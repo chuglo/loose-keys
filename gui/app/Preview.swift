@@ -395,7 +395,7 @@ final class SampleEngine: Engine {
     }
 
     private static var monitor: String {
-        let error = listFull ? "\"\(fullNotice)\"" : "null"
+        let notice = listFull ? "\"\(fullNotice)\"" : "null"
         let fullPass = completedPass ? #""2026-10-14T12:00:00Z""# : "null"
         let helperFailed = helperError ? #""Could not watch the home folder for changes.""# : "null"
         let lastScan = lastCheck.map { "\"\($0)\"" } ?? "null"
@@ -404,7 +404,7 @@ final class SampleEngine: Engine {
          "menu_bar":\(menuBar),"app_login":\(appLogin ?? (menuBar && monitoring ? 2 : 1)),
          "update_check":\(updateCheck.map { String($0) } ?? "null"),
          "health":{"running":\(monitoring && !helperStopped && !helperUnregistered && !helperNeedsApproval),"last_scan":\(lastScan),"full_pass":\(fullPass),"left":\(completedPass ? 0 : 4),"unread":\(unread),"error":\(helperFailed)},
-         "error":\(error),"pending_delivery":\(pendingDelivery),"attempts":\(attempts),"results":null}
+         "error":null,"notice":\(notice),"pending_delivery":\(pendingDelivery),"attempts":\(attempts),"results":null}
         """
     }
 }
@@ -1812,9 +1812,9 @@ enum Checks {
             expect(false, "the sample's credential in two files is one row in the review list")
         }
 
-        // The engine reports a full review list in the field where it
-        // reports a storage failure. The background checks still run then,
-        // and consent to them can still be withdrawn.
+        // The engine reports a full review list in `notice`, separately from
+        // `error`. The background checks still run then, and consent to them
+        // can still be withdrawn.
         SampleEngine.listFull = true
         SampleEngine.monitoring = true
         SampleEngine.unread = 27

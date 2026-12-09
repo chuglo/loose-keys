@@ -529,10 +529,12 @@ let refused = Result<String, EngineError>.failure(EngineError(message: "That act
     let bench = Bench()
     let older = await bench.ask("pending_review") { await $0.refreshReview() }
     let newer = await bench.request { await $0.refreshReview() }
-    await bench.answer(older, refused)
+    bench.answer(older.call, refused)
+    let followup = await bench.next("pending_review", after: 1)
     check(bench.model.reviewProblem == nil && bench.model.failure == nil,
           "review: a read that fails while a later request waits reports nothing: the next read answers")
-    bench.answer(await bench.next("pending_review", after: 1), .success(reviewList(2)))
+    bench.answer(followup, .success(reviewList(2)))
+    await older.done.value
     await newer.value
     check(bench.model.reviewProblem == nil && bench.model.failure == nil,
           "review: an older request that failed reports nothing over the newer list")
@@ -615,11 +617,13 @@ let refused = Result<String, EngineError>.failure(EngineError(message: "That act
     await bench.answer(first, .success(reviewList(2)))
     let failing = await bench.ask("pending_review") { await $0.refreshReview() }
     let after = await bench.request { await $0.refreshReview() }
-    await bench.answer(failing, refused)
+    bench.answer(failing.call, refused)
+    let afterRead = await bench.next("pending_review", after: 2)
     check(bench.model.reviewProblem == nil && bench.model.failure == nil
           && bench.model.reviewCount == 2 && bench.model.reviewRows.count == 2,
           "review: the last list read stays shown while the read after a failed one is made")
-    bench.answer(await bench.next("pending_review", after: 2), .success(reviewList(3)))
+    bench.answer(afterRead, .success(reviewList(3)))
+    await failing.done.value
     await after.value
     check(bench.model.reviewCount == 3 && bench.model.reviewRows.count == 3 && bench.model.reviewProblem == nil,
           "review: the list read after a failed read is the one shown")
@@ -639,8 +643,9 @@ let refused = Result<String, EngineError>.failure(EngineError(message: "That act
     // A refresh's read fails while a poll waits: the poll's read answers for both.
     let refresh = await bench.ask("pending_review") { await $0.refreshReview() }
     let poll = await bench.request { await $0.refreshReview(reportFailure: false) }
-    await bench.answer(refresh, refused)
+    bench.answer(refresh.call, refused)
     bench.answer(await bench.next("pending_review", after: 1), refused)
+    await refresh.done.value
     await poll.value
     check(bench.model.reviewProblem != nil && bench.model.failure?.title == FailureTitle.openReview,
           "review: a refresh's failure, answered by a poll's read, is still shown in an alert")
@@ -726,10 +731,12 @@ let refused = Result<String, EngineError>.failure(EngineError(message: "That act
     await bench.answer(first, .success(monitorStatus(enabled: false)))
     let older = await bench.ask("monitor_status") { await $0.refreshMonitor() }
     let newer = await bench.request { await $0.refreshMonitor() }
-    await bench.answer(older, refused)
+    bench.answer(older.call, refused)
+    let newerRead = await bench.next("monitor_status", after: 2)
     check(bench.model.monitor?.enabled == false,
           "monitor: the last status read stays shown while the read after a failed one is made")
-    bench.answer(await bench.next("monitor_status", after: 2), .success(monitorStatus(enabled: true)))
+    bench.answer(newerRead, .success(monitorStatus(enabled: true)))
+    await older.done.value
     await newer.value
     check(bench.model.monitor?.enabled == true,
           "monitor: an older request that failed does not take the newer status away")
@@ -2011,11 +2018,18 @@ func helperStatus(login: Int, running: Bool, paused: Bool = false) -> String {
     model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(monitorStatus(enabled: true, running: true).utf8))
     check(model.menuBarLine == "Checking your files…",
           "menu bar: the helper's first pass is checking, not a count")
-    let checked = json(["enabled": true, "paused": false, "login": 2, "menu_bar": true,
+    let midPass = json(["enabled": true, "paused": false, "login": 2, "menu_bar": true,
                         "app_login": 2, "health": ["running": true, "last_scan": "2026-11-03T05:39:00Z"],
                         "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(midPass.utf8))
+    check(model.menuBarLine == "Checking your files…",
+          "menu bar: during the first full pass, the empty list keeps saying checking")
+    let checked = json(["enabled": true, "paused": false, "login": 2, "menu_bar": true,
+                        "app_login": 2,
+                        "health": ["running": true, "last_scan": "2026-11-03T05:39:00Z", "full_pass": "2026-11-03T05:45:00Z"],
+                        "pending_delivery": false, "attempts": 0])
     model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(checked.utf8))
-    check(model.menuBarLine == "0 loose keys worth reviewing", "menu bar: after a helper check, the empty list is counted")
+    check(model.menuBarLine == "0 loose keys worth reviewing", "menu bar: after a helper full pass, the empty list is counted")
     model.monitor = nil
     check(model.menuBarLine == "0 loose keys worth reviewing", "menu bar: an unread helper status changes nothing")
 }
@@ -2029,11 +2043,13 @@ func helperStatus(login: Int, running: Bool, paused: Bool = false) -> String {
     await bench.answer(first, .success(old))
     let failing = await bench.ask("automatic_coverage") { await $0.refreshAutomaticCoverage() }
     let queued = await bench.request { await $0.refreshAutomaticCoverage() }
-    await bench.answer(failing, refused)
+    bench.answer(failing.call, refused)
+    let queuedRead = await bench.next("automatic_coverage", after: 2)
     check(bench.model.automaticCoverage?.unreadGaps?.first?.paths == ["~/old"]
           && bench.model.automaticCoverageError == nil,
           "coverage: a superseded failure preserves the saved list while the next read is pending")
-    bench.answer(await bench.next("automatic_coverage", after: 2), .success(newer))
+    bench.answer(queuedRead, .success(newer))
+    await failing.done.value
     await queued.value
     check(bench.model.automaticCoverage?.unreadGaps?.first?.paths == ["~/new"],
           "coverage: the last read supplies paths and completion time together")
@@ -2072,9 +2088,216 @@ func helperStatus(login: Int, running: Bool, paused: Bool = false) -> String {
           "coverage: the matching union restores the automatic place")
 }
 
+@MainActor func readTurnsWaitsForDeferredFollowup() async {
+    let bench = Bench()
+    var olderReturned = false
+    let older = await bench.ask("pending_review") {
+        await $0.refreshReview()
+        olderReturned = true
+    }
+    let newer = await bench.request { await $0.refreshReview() }
+    bench.answer(older.call, refused)
+    let followup = await bench.next("pending_review", after: 1)
+    check(!olderReturned,
+          "review: a failed read that defers to a follow-up waits until the follow-up finishes")
+    bench.answer(followup, .success(reviewList(2)))
+    await older.done.value
+    await newer.value
+    check(olderReturned && bench.model.reviewRows.count == 2 && bench.model.reviewProblem == nil,
+          "review: after the follow-up answers, the deferred caller wakes with the new list")
+}
+
+@MainActor func monitorStorageErrorNotMaskedWhenReviewFull() async {
+    let model = AppModel(engine: HeldEngine())
+    model.review = try? decodeEngine(ReviewList.self, from: Data(reviewStates([], full: true).utf8))
+    let storageError = json(["enabled": true, "paused": false, "login": 2, "menu_bar": false,
+                             "app_login": 1, "error": "Loose Keys could not open its saved data.",
+                             "notice": NSNull(), "health": ["running": true],
+                             "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(storageError.utf8))
+    check(model.monitorFailure == "Loose Keys could not open its saved data."
+          && model.listFullNotice == nil && model.backgroundState == .unavailable,
+          "monitor: a real storage error stays visible even when the review list is full")
+
+    model.review = nil
+    let noticeOnly = json(["enabled": true, "paused": false, "login": 2, "menu_bar": false,
+                           "app_login": 1, "error": NSNull(),
+                           "notice": "Worth Reviewing is full, so some findings aren't in it. Fix some items, then scan again.",
+                           "health": ["running": true],
+                           "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(noticeOnly.utf8))
+    check(model.monitorFailure == nil && model.listFullNotice != nil && model.backgroundState == .active,
+          "monitor: list full notice shows without masking storage errors or disabling checks")
+}
+
+@MainActor func openReviewGuardsFilterPaneAndUnusableList() async {
+    let bench = Bench()
+    let model = bench.model
+    model.start(reviewRoute: false)
+    bench.answer(await bench.next("places"), .success(places([])))
+    bench.answer(await bench.next("pending_review"), .success(reviewList(1)))
+    bench.answer(await bench.next("monitor_status"), .success(monitorStatus(enabled: true)))
+
+    model.pane = .review
+    model.search = "no-such-finding"
+    bench.engine.fire("open-review")
+    bench.answer(await bench.next("pending_review", after: 1), .success(reviewList(1)))
+    await eventually("open-review selects the finding") { !model.selectedReviews.isEmpty }
+    check(model.search.isEmpty && model.selectedReview == 1 && model.currentReview?.id == 1,
+          "open-review: clears a hiding filter so the selected finding is shown")
+
+    model.selectedReviews = []
+    bench.engine.fire("open-review")
+    let refresh = await bench.next("pending_review", after: 2)
+    model.pane = .stored
+    bench.answer(refresh, .success(kindsList([("open", false), ("open", true)])))
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    check(model.pane == .stored && model.selectedReviews.isEmpty && !model.inspectorShown,
+          "open-review: leaving Worth Reviewing before the refresh finishes opens no inspector elsewhere")
+
+    model.pane = .review
+    model.review = try? decodeEngine(ReviewList.self, from: Data(reviewList(1).utf8))
+    bench.engine.fire("open-review")
+    bench.answer(await bench.next("pending_review", after: 3), refused)
+    await eventually("open-review failure sets reviewProblem") { model.reviewProblem != nil }
+    try? await Task.sleep(nanoseconds: 20_000_000)
+    check(model.selectedReviews.isEmpty && !model.inspectorShown,
+          "open-review: a failed refresh selects no stale item")
+}
+
+@MainActor func restartHelperGuardsReentrancyAndSetsStarting() async {
+    let clock = HeldSleep()
+    let now = FakeNow()
+    let bench = Bench(clock: clock, now: now)
+    let model = bench.model
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(helperStatus(login: 2, running: false).utf8))
+    check(!model.restartingHelper, "restart: starts idle")
+    model.restartHelper()
+    check(model.restartingHelper, "restart: marks restart in progress")
+    model.restartHelper()
+    let stop = await bench.next("set_login_startup")
+    check(await bench.holdsOnly(1, "set_login_startup") && stop.args["enabled"] as? Bool == false,
+          "restart: a second press while stopping does not start a racing restart")
+    bench.answer(stop, .success("1"))
+    let start = await bench.next("set_login_startup", after: 1)
+    check(start.args["enabled"] as? Bool == true, "restart: registers after stopping")
+    bench.answer(start, .success("2"))
+    bench.answer(await bench.next("monitor_status"), .success(helperStatus(login: 2, running: false)))
+    await eventually("restart refreshes status") { clock.isWaiting }
+    check(model.backgroundState == .starting,
+          "restart: after registering the helper, it counts as starting for 15 seconds")
+    await clock.wake(after: 2_000_000_000)
+    bench.answer(await bench.next("monitor_status", after: 1), .success(helperStatus(login: 2, running: true)))
+    await eventually("restart completes") { !model.restartingHelper && model.backgroundState == .active }
+    check(bench.engine.held("set_login_startup").count == 2,
+          "restart: two clicks ran one stop-and-start sequence")
+}
+
+@MainActor func menuBarLineMatchesHelperFirstPass() async {
+    let clock = HeldSleep()
+    let now = FakeNow()
+    let bench = Bench(clock: clock, now: now)
+    let model = bench.model
+    model.review = try? decodeEngine(ReviewList.self, from: Data(reviewList(0).utf8))
+    model.places = try? decodeEngine(ScanPlaces.self, from: Data(places([]).utf8))
+    model.setMonitoring(enabled: true, paused: false)
+    for index in 0..<3 {
+        bench.answer(await bench.next("prepare_access", after: index), .success("null"))
+    }
+    bench.answer(await bench.next("set_monitoring"), .success("null"))
+    bench.answer(await bench.next("monitor_status"), .success(monitorStatus(enabled: true, running: false)))
+    await eventually("monitor status arrives") { model.monitor != nil }
+    check(model.backgroundState == .starting && model.menuBarLine == "Checking your files…",
+          "menu bar: while starting its first pass it says Checking your files…")
+    let midPass = json(["enabled": true, "paused": false, "login": 2, "menu_bar": true,
+                        "app_login": 2, "health": ["running": true, "last_scan": "2026-11-03T05:39:00Z"],
+                        "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(midPass.utf8))
+    check(model.menuBarLine == "Checking your files…",
+          "menu bar: mid-first-pass with no full pass yet keeps saying Checking your files…")
+    let donePass = json(["enabled": true, "paused": false, "login": 2, "menu_bar": true,
+                         "app_login": 2,
+                         "health": ["running": true, "last_scan": "2026-11-03T05:39:00Z", "full_pass": "2026-11-03T05:45:00Z"],
+                         "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(donePass.utf8))
+    check(model.menuBarLine == "0 loose keys worth reviewing",
+          "menu bar: after the first full pass finishes, the empty list is counted")
+    await clock.wake(after: 2_000_000_000)
+    bench.answer(await bench.next("monitor_status", after: 1),
+                 .success(monitorStatus(enabled: true, running: true, fullPass: "2026-11-03T05:45:00Z")))
+    await eventually("menu bar polling stopped cleanly") { !model.menuBarOn }
+}
+
+@MainActor func helperStartingDoesNotMaskFailureOrPause() async {
+    let clock = HeldSleep()
+    let now = FakeNow()
+    let bench = Bench(clock: clock, now: now)
+    let model = bench.model
+    model.places = try? decodeEngine(ScanPlaces.self, from: Data(places([]).utf8))
+    model.setMonitoring(enabled: true, paused: false)
+    for index in 0..<3 {
+        bench.answer(await bench.next("prepare_access", after: index), .success("null"))
+    }
+    bench.answer(await bench.next("set_monitoring"), .success("null"))
+    bench.answer(await bench.next("monitor_status"), .success(monitorStatus(enabled: true)))
+    await clock.wake(after: 2_000_000_000)
+    bench.answer(await bench.next("monitor_status", after: 1), .success(monitorStatus(enabled: true)))
+
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(helperStatus(login: 4, running: false).utf8))
+    check(!model.helperStarting && model.backgroundState == .helperNotRunning,
+          "background status: login error 4 is not masked by starting")
+
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(helperStatus(login: 2, running: false, paused: true).utf8))
+    check(model.backgroundState == .paused,
+          "background status: paused is not masked by starting")
+}
+
+@MainActor func inspectorClosesWhenLeavingStoredToOverview() async {
+    let model = AppModel(engine: HeldEngine())
+    model.review = try? decodeEngine(ReviewList.self, from: Data(kindsList([("open", false), ("open", true)]).utf8))
+    model.pane = .stored
+    model.selectedReview = 2
+    check(model.inspectorShown, "inspector: selecting a stored sign-in opens details")
+    model.pane = .overview
+    check(model.selectedReviews.isEmpty && !model.inspectorShown,
+          "inspector: leaving a list to Overview closes the auto-opened inspector")
+    model.pane = .review
+    check(!model.inspectorShown, "inspector: entering another list does not reopen an empty inspector")
+
+    model.pane = .stored
+    model.toggleInspector()
+    check(model.inspectorShown && model.selectedReviews.isEmpty,
+          "inspector: toolbar toggle opens empty inspector")
+    model.pane = .overview
+    check(model.inspectorShown, "inspector: leaving to Overview preserves an explicit empty inspector")
+    model.pane = .stored
+    check(model.inspectorShown, "inspector: returning keeps an explicit empty inspector")
+}
+
+@MainActor func welcomeHiddenWhenReviewListFullWithNoReviewItems() async {
+    let model = AppModel(engine: HeldEngine())
+    model.review = try? decodeEngine(ReviewList.self, from: Data(reviewStates([], full: true).utf8))
+    let noticeOnly = json(["enabled": false, "paused": false, "login": 1, "menu_bar": false,
+                           "app_login": 1, "error": NSNull(),
+                           "notice": "Worth Reviewing is full, so some findings aren't in it. Fix some items, then scan again.",
+                           "health": [String: Any](),
+                           "pending_delivery": false, "attempts": 0])
+    model.monitor = try? decodeEngine(MonitorStatus.self, from: Data(noticeOnly.utf8))
+    check(!model.showsWelcome && model.listFullNotice != nil,
+          "welcome: a full review list hides the Welcome page even with zero open review items")
+}
+
 @main enum RefreshOrder {
     @MainActor static func main() async {
         let cases: [(String, @MainActor () async -> Void)] = [
+            ("read turns: waits for deferred follow-up read", readTurnsWaitsForDeferredFollowup),
+            ("monitor: storage error stays visible when review list is full", monitorStorageErrorNotMaskedWhenReviewFull),
+            ("open-review: guards filter, pane change, and failed refresh", openReviewGuardsFilterPaneAndUnusableList),
+            ("background checks: Restart Helper guards reentrancy and sets starting", restartHelperGuardsReentrancyAndSetsStarting),
+            ("menu bar: tracks helper first full pass and starting", menuBarLineMatchesHelperFirstPass),
+            ("background checks: starting does not mask failure or pause", helperStartingDoesNotMaskFailureOrPause),
+            ("inspector: closes auto-opened inspector when leaving stored to Overview", inspectorClosesWhenLeavingStoredToOverview),
+            ("welcome: full review list hides Welcome with no open review items", welcomeHiddenWhenReviewListFullWithNoReviewItems),
             ("automatic coverage: ordered reads and failures", automaticCoverageReads),
             ("automatic coverage: follows the manual report", automaticCoverageFollowsTheManualReport),
             ("multiple review selection", multipleReviewSelection),

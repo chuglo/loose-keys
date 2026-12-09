@@ -279,6 +279,7 @@ struct MonitorView {
     error: Option<String>,
     pending_delivery: bool,
     attempts: u8,
+    notice: Option<String>,
     results: Option<ResultsView>,
 }
 
@@ -312,6 +313,10 @@ fn monitor_status(app: &App) -> MonitorView {
     let r = refresh_state(app);
     // Each copied out on its own, so no lock is held while another is taken.
     let error = app.storage_error.lock().unwrap().clone();
+    let notice = (error.is_none() && r.full).then(|| {
+        "Worth Reviewing is full, so some findings aren't in it. Fix some items, then scan again."
+            .to_string()
+    });
     let results = app.report.lock().unwrap().as_ref().map(ManualReport::view);
     MonitorView {
         enabled: r.monitoring,
@@ -323,13 +328,10 @@ fn monitor_status(app: &App) -> MonitorView {
         app_login: unsafe { ch_app_login_status() },
         update_check: r.update_check,
         health: health(&r.agent),
-        error: error.or_else(|| {
-            r.full.then(|| {
-                "Worth Reviewing is full, so some findings aren't in it. Fix some items, then scan again.".to_string()
-            })
-        }),
+        error,
         pending_delivery: r.items.iter().any(|i| r.alerting(i, now())),
         attempts: r.attempts,
+        notice,
         results,
     }
 }
@@ -2176,6 +2178,30 @@ mod tests {
             );
             std::fs::remove_dir_all(home).unwrap();
         }
+    }
+
+    #[test]
+    fn monitor_status_separates_storage_error_from_list_full_notice() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, app) = engine("monitor-notice");
+        update_state(&app, |state| state.full = true).unwrap();
+        let full = ask(&app, "monitor_status", "{}")["ok"].clone();
+        assert_eq!(full["error"], serde_json::Value::Null);
+        assert_eq!(
+            full["notice"],
+            "Worth Reviewing is full, so some findings aren't in it. Fix some items, then scan again."
+        );
+
+        let state_file = home.join(review::STATE_DIR).join("state.json");
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let failed = ask(&app, "monitor_status", "{}")["ok"].clone();
+        assert_eq!(
+            failed["error"],
+            "The review list file is not private, is the wrong kind of file, or is too large."
+        );
+        assert_eq!(failed["notice"], serde_json::Value::Null);
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -24,7 +24,7 @@ struct MainView: View {
         // A sidebar the person has used is not hidden from them again: not on
         // coming back to Overview, nor when the first page's question returns.
         .onChange(of: model.pane) { _, pane in
-            if pane != .overview { model.sidebarAsked = true }
+            if (pane ?? .overview) != .overview { model.sidebarAsked = true }
         }
         .onChange(of: model.showsWelcome) { was, now in
             if was && !now { model.sidebarAsked = true }
@@ -101,7 +101,7 @@ struct MainView: View {
 
     /// The first page is showing.
     private var welcomeShown: Bool {
-        model.showsWelcome && !model.preparingAccess && model.pane == .overview
+        model.showsWelcome && !model.preparingAccess && (model.pane ?? .overview) == .overview
     }
 
     private var columns: Binding<NavigationSplitViewVisibility> {
@@ -219,7 +219,7 @@ struct MainView: View {
             }
         }
         // Only on the lists it filters: the Overview has nothing to filter.
-        if model.pane != .overview {
+        if (model.pane ?? .overview) != .overview {
             ToolbarItem {
                 FilterField(text: $model.search)
                     .frame(width: 180)

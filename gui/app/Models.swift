@@ -108,6 +108,7 @@ struct MonitorStatus: Decodable {
     let updateCheck: Bool?
     let health: HelperHealth
     let error: String?
+    let notice: String?
     let pendingDelivery: Bool
     let attempts: Int
     let results: ScanResults?

@@ -117,7 +117,6 @@ final class ReadTurns {
     private var asked = 0
     /// How many requests had been made when the read now out, or the last one, began.
     private var began = 0
-    private var answered = 0
     /// The newest request that asked for a failure to be shown in an alert.
     private var alertAsked = 0
     /// The newest request a read has shown an answer for: what it read, or
@@ -142,14 +141,13 @@ final class ReadTurns {
         asked += 1
         let mine = asked
         if alert { alertAsked = mine }
-        while answered < mine {
+        while shown < mine {
             if reading == nil {
                 began = asked
                 let covers = began
                 let alerts = alertAsked > shown
                 reading = Task {
-                    if await read(alerts) { self.shown = covers }
-                    self.answered = covers
+                    if await read(alerts) || !self.askedAgain { self.shown = covers }
                     self.reading = nil
                 }
             }
@@ -211,8 +209,14 @@ final class AppModel: ObservableObject {
     @Published var started: Date?
     @Published var selectedReviews: Set<ReviewItem.ID> = [] {
         didSet {
-            if selectedReviews != oldValue, pane == .review || pane == .setAside || pane == .stored {
-                showInspectorForSelection(!selectedReviews.isEmpty)
+            if selectedReviews != oldValue {
+                if !selectedReviews.isEmpty {
+                    if pane == .review || pane == .setAside || pane == .stored {
+                        showInspectorForSelection(true)
+                    }
+                } else {
+                    showInspectorForSelection(false)
+                }
             }
         }
     }
@@ -640,12 +644,12 @@ final class AppModel: ObservableObject {
     /// The menu's first line: fixed words and a count, never a path or a name.
     var menuBarLine: String {
         switch menuBarMark {
+        case .plain where helperFirstPass:
+            return String(localized: "Checking your files…",
+                          comment: "The menu bar menu's first line while automatic scanning reads every file for the first time, as the Overview's heading says it.")
         case .plain where nothingChecked:
-            return backgroundState == .active
-                ? String(localized: "Checking your files…",
-                         comment: "The menu bar menu's first line while automatic scanning reads every file for the first time, as the Overview's heading says it.")
-                : String(localized: "No scan this session",
-                         comment: "The menu bar menu's first line when the list is empty and nothing has been checked since the app opened: no scan, and no check by the helper.")
+            return String(localized: "No scan this session",
+                          comment: "The menu bar menu's first line when the list is empty and nothing has been checked since the app opened: no scan, and no check by the helper.")
         case .open, .plain:
             return String(localized: "\(openCount) loose keys worth reviewing",
                           comment: "The menu bar menu's first line: how many findings in Worth Reviewing need the person's attention. A loose key is a credential left in a plain file.")
@@ -896,8 +900,14 @@ final class AppModel: ObservableObject {
             showWindow(review: true)
             Task {
                 await refreshReview()
-                selectedReview = review?.items.filter { !$0.isStored && $0.status == "open" }
-                    .max { $0.revision < $1.revision }?.id
+                guard pane == .review, reviewProblem == nil else { return }
+                let newest = reviewPaneItems.max { $0.revision < $1.revision }?.id
+                if let newest {
+                    if !reviewShown.contains(where: { $0.id == newest }) { search = "" }
+                    selectedReview = newest
+                } else {
+                    selectedReview = nil
+                }
             }
         case "review-ready":
             Task { await refreshReview() }
@@ -1344,7 +1354,8 @@ final class AppModel: ObservableObject {
         guard let monitor, monitorFailure == nil else { return .unavailable }
         if !monitor.enabled { return .off }
         if monitor.login == 3 { return .needsApproval }
-        if helperStarting { return .starting }
+        if monitor.login == 4 { return .helperNotRunning }
+        if helperStarting { return monitor.paused ? .paused : .starting }
         if monitor.login != 2 || monitor.health.running == false { return .helperNotRunning }
         guard monitor.health.running == true else { return .waitingForHelper }
         if monitor.paused { return .paused }
@@ -1352,13 +1363,17 @@ final class AppModel: ObservableObject {
         return .active
     }
 
-    /// When the person turned automatic scanning on in this launch.
+    /// When the person turned automatic scanning on in this launch, or Restart
+    /// Helper registered it.
     private var turnedOn: Date?
+    @Published private(set) var restartingHelper = false
 
     /// The helper takes a few seconds to start after automatic scanning is
     /// turned on. Until it runs, or for 15 seconds, it is starting, not stopped.
     var helperStarting: Bool {
-        guard let turnedOn, let monitor, monitor.enabled, monitor.health.running != true else { return false }
+        guard let turnedOn, let monitor, monitor.enabled,
+              monitor.login == 1 || monitor.login == 2,
+              monitor.health.running != true else { return false }
         return now().timeIntervalSince(turnedOn) < 15
     }
 
@@ -1392,19 +1407,19 @@ final class AppModel: ObservableObject {
     /// has anything to show. A state not yet known, or a failure, is the full
     /// page, which says what it is.
     var showsWelcome: Bool {
-        guard let monitor, monitor.error == nil, monitor.health.error == nil, !monitor.enabled, monitor.health.lastScan == nil,
-              let review, reviewProblem == nil, !review.items.contains(where: { !$0.isStored }),
+        guard let monitor, monitor.error == nil, monitor.notice == nil, monitor.health.error == nil,
+              !monitor.enabled, monitor.health.lastScan == nil,
+              let review, reviewProblem == nil, !review.full,
+              !review.items.contains(where: { !$0.isStored }),
               results == nil, phase != .scanning else { return false }
         return true
     }
 
     /// Why background checks cannot be changed: the app's private state could
     /// not be read or saved. The engine puts its notice that the review list
-    /// is full in the same field, and that is no failure. The checks still
-    /// run then, and consent to them can still be withdrawn.
+    /// is full in `monitor.notice`, not here.
     var monitorFailure: String? {
-        guard let error = monitor?.error else { return nil }
-        return review?.full == true && review?.error == nil ? nil : error
+        monitor?.error
     }
 
     /// Whether the Scan Automatically switch can be used, on the Overview and
@@ -1415,10 +1430,10 @@ final class AppModel: ObservableObject {
         monitorFailure == nil && phase != .scanning && !preparingAccess && (monitor.enabled || places?.home != nil)
     }
 
-    /// The engine's notice that the review list is full, from the field
-    /// where it reports a failure. Shown as a note, not an error.
+    /// The engine's notice that the review list is full, from `monitor.notice`.
+    /// Shown as a note, not an error.
     var listFullNotice: String? {
-        monitorFailure == nil ? monitor?.error : nil
+        monitorFailure == nil ? monitor?.notice : nil
     }
 
     func setMonitoring(enabled: Bool, paused: Bool, from origin: ActionOrigin = .window) {
@@ -1433,7 +1448,8 @@ final class AppModel: ObservableObject {
         attempt(FailureTitle.automaticScanning, from: origin) {
             if needsAccess, try await !self.prepareAccess() { return }
             try await self.engine.send("set_monitoring", ["enabled": enabled, "paused": paused])
-            if needsAccess { self.turnedOn = self.now() }
+            if !enabled { self.turnedOn = nil }
+            else if needsAccess { self.turnedOn = self.now() }
             await self.refreshMonitor()
             await self.refreshMonitorSoon()
         }
@@ -1451,14 +1467,18 @@ final class AppModel: ObservableObject {
     /// registered is only started. Stopping waits until macOS has finished.
     /// A button in Settings only.
     func restartHelper() {
+        guard !restartingHelper else { return }
+        restartingHelper = true
         let registered = monitor?.login == 2
         attempt(FailureTitle.restartHelper, from: .settings) {
+            defer { self.restartingHelper = false }
             var result = 1
             if registered {
                 result = try await self.engine.request("set_login_startup", ["enabled": false])
             }
             if result != 4 {
                 result = try await self.engine.request("set_login_startup", ["enabled": true])
+                if result == 2 { self.turnedOn = self.now() }
             }
             await self.refreshMonitor()
             await self.refreshMonitorSoon()

@@ -76,7 +76,7 @@ extension AppModel {
     /// The first page's question needs no sidebar: every list is empty. A
     /// sidebar the person opens there stays theirs.
     var welcomeHidesSidebar: Bool {
-        showsWelcome && pane == .overview && !sidebarAsked
+        showsWelcome && (pane ?? .overview) == .overview && !sidebarAsked
     }
 
     var sidebarShown: Bool {

@@ -1909,9 +1909,10 @@ is replaced (macOS behaviour).
   Checking Your Files… or, once items turn up, Still checking your files…;
   after it, the line is when the helper last checked. "From earlier scans."
   is only for a list nothing has checked in this launch. For 15 seconds
-  after the person turns automatic scanning on, a helper that is not yet
-  running is Starting…, not Helper Not Running (`helperStarting`, timed by
-  the model's clock). The update question, a row at the bottom, waits
+  after the person turns automatic scanning on or Restart Helper registers
+  the helper, a helper with login status 1 or 2 that is not yet running shows
+  Starting…, unless paused, instead of Helper Not Running (`helperStarting`,
+  timed by the model's clock). The update question, a row at the bottom, waits
   until a scan or the helper's first full pass has an answer, and none is
   running, so the first page and a scan's progress come without it [17].
   Folder controls, skipped

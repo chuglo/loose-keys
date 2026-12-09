@@ -74,6 +74,7 @@ struct SettingsView: View {
                     switch helper.fix {
                     case .restart:
                         Button("Restart Helper") { model.restartHelper() }
+                            .disabled(model.restartingHelper)
                     case .approve:
                         Button("Open System Settings") { model.openLoginItems() }
                     }

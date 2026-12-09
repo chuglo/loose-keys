@@ -33,9 +33,8 @@ enum Releases {
 /// does, and no cookie, cached reply, saved password or followed redirect.
 final class GitHubReleases: ReleaseSource {
     private static let api = URL(string: "https://api.github.com/repos/chuglo/loose-keys/releases/latest")!
-    private let session: URLSession
 
-    init() {
+    func latest() async throws -> Data {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
@@ -45,10 +44,8 @@ final class GitHubReleases: ReleaseSource {
         configuration.timeoutIntervalForRequest = 30
         configuration.timeoutIntervalForResource = 60
         configuration.waitsForConnectivity = false
-        session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
-    }
-
-    func latest() async throws -> Data {
+        let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         var request = URLRequest(url: Self.api)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("LooseKeys", forHTTPHeaderField: "User-Agent")
