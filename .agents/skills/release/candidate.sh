@@ -75,7 +75,22 @@ ditto -c -k --keepParent "target/release/bundle/macos/$APP" "$OUT/share/$ZIP"
 # own, so a volume of the same name elsewhere is never read or ejected.
 MOUNT="$OUT/dmg-mount"
 mkdir "$MOUNT" "$OUT/unzipped"
+MOUNTED_DMG=
+cleanup_dmg() {
+    code=$?
+    trap - EXIT HUP INT TERM
+    if [ -n "$MOUNTED_DMG" ]; then
+        hdiutil detach "$MOUNTED_DMG" > /dev/null 2>&1 || true
+        MOUNTED_DMG=
+    fi
+    exit "$code"
+}
+trap cleanup_dmg EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 logged dmg-attach hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$MOUNT" "$OUT/share/$DMG"
+MOUNTED_DMG=$MOUNT
 problem=
 [ "$(readlink "$MOUNT/Applications")" = /Applications ] || problem='its Applications shortcut is wrong'
 [ -n "$problem" ] || codesign --verify --deep --strict "$MOUNT/$APP" > "$OUT/dmg-codesign.log" 2>&1 \
@@ -83,7 +98,11 @@ problem=
 [ -n "$problem" ] || ditto -x -k "$OUT/share/$ZIP" "$OUT/unzipped" || problem='the zip could not be unpacked'
 [ -n "$problem" ] || diff -qr "$OUT/unzipped/$APP" "$MOUNT/$APP" > "$OUT/dmg-diff.log" 2>&1 \
     || problem="its app differs from the zipped app; see $OUT/dmg-diff.log"
-hdiutil detach "$MOUNT" > "$OUT/dmg-detach.log" 2>&1 || problem="${problem:-it could not be ejected}; see $OUT/dmg-detach.log"
+if hdiutil detach "$MOUNT" > "$OUT/dmg-detach.log" 2>&1; then
+    MOUNTED_DMG=
+else
+    problem="${problem:-it could not be ejected}; see $OUT/dmg-detach.log"
+fi
 [ -z "$problem" ] || fail "the disk image: $problem"
 rm -rf "$MOUNT" "$OUT/unzipped"
 

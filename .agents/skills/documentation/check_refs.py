@@ -61,6 +61,7 @@ class Repo:
         self._words = None
         self._source = None
         self._anchors = {}
+        self._removed = {}
 
     def exists(self, rel):
         rel = os.path.normpath(rel).replace(os.sep, "/")
@@ -114,16 +115,29 @@ class Repo:
     def removed(self, name, word):
         """Where a name the code no longer has went, for a finding's detail,
         or "" when the code never had it."""
-        # Attached, so a name starting with -- is not read as an option.
-        last = self.last_change(f"-S{name}", "--", ".", ":(exclude)*.md")
+        key = (name, word)
+        if key in self._removed:
+            return self._removed[key]
+        if word:
+            last = self.last_change(
+                "-G", f"(^|[^[:alnum:]_]){re.escape(name)}([^[:alnum:]_]|$)",
+                "--", ".", ":(exclude)*.md",
+            )
+        else:
+            # Attached, so a name starting with -- is not read as an option.
+            last = self.last_change(f"-S{name}", "--", ".", ":(exclude)*.md")
         if not last:
-            return ""
-        # While HEAD still has it, the newest match is the commit that added it.
-        grep = ["git", "-C", self.root, "grep", "-q", "-F", *(["-w"] if word else []),
-                "-e", name, "HEAD", "--", ".", ":(exclude)*.md"]
-        if subprocess.run(grep).returncode == 0:
-            return " (removed, not committed)"
-        return f" since {last}"
+            result = ""
+        else:
+            # While HEAD still has it, the newest match is the commit that added it.
+            grep = ["git", "-C", self.root, "grep", "-q", "-F", *(["-w"] if word else []),
+                    "-e", name, "HEAD", "--", ".", ":(exclude)*.md"]
+            if subprocess.run(grep).returncode == 0:
+                result = " (removed, not committed)"
+            else:
+                result = f" since {last}"
+        self._removed[key] = result
+        return result
 
 
 def slug(heading):

@@ -9,6 +9,7 @@ holds several planted items, read the rows it prints for that file.
 """
 
 import json
+import re
 import sys
 from collections import defaultdict
 
@@ -24,7 +25,13 @@ def rows(path, where):
             continue
         head = texts[1:texts.index("Where")]
         head = [text for text in head if not text.startswith("Set Aside") and not text.startswith("Move to")]
-        files = [text.split(", line ")[0][2:] for text in texts if text.startswith("~/")]
+        files = []
+        for text in texts:
+            if not text.startswith("~/") or text.endswith(" (fixed here)"):
+                continue
+            text = text.removesuffix(" (set aside here)")
+            text = re.sub(r", line \d+$", "", text)
+            files.append(text[2:])
         out.append({
             "list": where,
             "title": head[0] if head else "?",

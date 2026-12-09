@@ -93,11 +93,12 @@ def sentence_text(root, rel):
     """A page's text for sentences: like prose(), but each code span is kept
     as the one word "C"."""
     text, _ = mdpages.blank_fences(mdpages.read(root, rel))
-    for pattern in (COMMENT, LINK_TARGET):
-        text = mdpages.blank(pattern, text)
-    text = mdpages.blank(QUOTED, text)
-    return mdpages.CODE_SPAN.sub(lambda m: "C" + re.sub(r"[^\n]", " ", m.group(0))[1:],
+    text = mdpages.blank(COMMENT, text)
+    text = mdpages.CODE_SPAN.sub(lambda m: "C" + re.sub(r"[^\n]", " ", m.group(0))[1:],
                                  text)
+    for pattern in (LINK_TARGET, QUOTED):
+        text = mdpages.blank(pattern, text)
+    return text
 
 
 def blocks(text):

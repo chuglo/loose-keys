@@ -186,7 +186,7 @@ func showTree(_ app: AXUIElement) {
 func pressControl(_ app: AXUIElement, _ name: String, nth: Int) throws {
     let roles = [kAXButtonRole, kAXCheckBoxRole, kAXMenuButtonRole, kAXPopUpButtonRole, kAXMenuItemRole, kAXRadioButtonRole, "AXLink", "AXSwitch"]
     let matches = named(app, name, in: roles)
-    guard nth < matches.count else { try fail("no control named \(name) (found \(matches.count))") }
+    guard nth >= 0, nth < matches.count else { try fail("no control named \(name) (found \(matches.count))") }
     try press(matches[nth], name)
 }
 
@@ -203,7 +203,7 @@ func openPage(_ app: AXUIElement, _ name: String) throws {
 func selectRows(_ app: AXUIElement, _ numbers: [String]) throws {
     guard let list = listRows(app) else { try fail("the page shows no list") }
     let picked = numbers == ["all"] ? list.rows : try numbers.map { (text: String) -> AXUIElement in
-        guard let n = Int(text), n < list.rows.count else { try fail("no row \(text) of \(list.rows.count)") }
+        guard let n = Int(text), n >= 0, n < list.rows.count else { try fail("no row \(text) of \(list.rows.count)") }
         return list.rows[n]
     }
     guard AXUIElementSetAttributeValue(list.table, kAXSelectedRowsAttribute as CFString, picked as CFArray) == .success else {
@@ -325,7 +325,7 @@ func run(_ args: [String]) throws {
             windowElements(app).flatMap { texts($0) }.contains { $0.contains(rest[0]) }
         }
     case "scan": try scan(app, limit: rest.first.flatMap(Double.init) ?? 180)
-    default: print(usage)
+    default: try fail(usage)
     }
 }
 

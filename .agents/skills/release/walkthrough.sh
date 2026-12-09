@@ -40,19 +40,20 @@ step "Starting a new VM, $VM, from $BASE"
 clone_guest "$BASE"
 nohup "$TART" run "$VM" --no-clipboard --no-audio --dir="share:$WORK/share:ro" > "$WORK/run.log" 2>&1 &
 GUEST_PID=$!
-tries=0
-until guest test -f "$S/decoys.tar" > /dev/null 2>&1; do
+deadline=$(( $(date +%s) + 180 ))
+until guest_timed "$GUEST_EXEC_TIMEOUT" test -f "$S/decoys.tar" > /dev/null 2>&1; do
     kill -0 "$GUEST_PID" 2> /dev/null || fail "VM process exited; see $WORK/run.log"
-    tries=$((tries + 1))
-    [ "$tries" -lt 90 ] || fail "the VM did not answer within three minutes; see $WORK/run.log"
+    [ "$(date +%s)" -lt "$deadline" ] || fail "the VM did not answer within three minutes; see $WORK/run.log"
     sleep 2
 done
 
 step 'Copying the app and the decoy home in'
 for file in "$ZIP" decoys.tar; do
-    here=$(shasum -a 256 "$WORK/share/$file" | cut -d ' ' -f 1)
-    there=$(guest shasum -a 256 "$S/$file" | cut -d ' ' -f 1)
-    [ "$here" = "$there" ] || fail "$file differs in the guest"
+    here=$(shasum -a 256 "$WORK/share/$file") || fail "could not hash $file"
+    here=${here%% *}
+    there=$(guest shasum -a 256 "$S/$file") || fail "could not hash $file in the guest"
+    there=${there%% *}
+    [ -n "$here" ] && [ "$here" = "$there" ] || fail "$file differs in the guest"
 done
 guest test ! -e "/Applications/$APP" || fail 'the guest already has the app'
 guest ditto -x -k "$S/$ZIP" /Applications

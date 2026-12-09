@@ -33,9 +33,11 @@ def keypairs(h):
         "crypto": {"cipher": "aes-128-ctr", "ciphertext": h.chars(64, HEX), "kdf": "scrypt", "mac": h.chars(64, HEX)},
         "id": "0c9d0c1e-0000-4000-8000-000000000001", "version": 3})
     h.expect(".foundry/keystores/deployer", "Ethereum keystore, encrypted with a password", STORED, "protected by its password")
-    h.json("Library/Ethereum/keystore/UTC--2026-01-02T10-00-00.000000000Z--" + h.chars(40, HEX), {
-        "address": h.chars(40, HEX), "crypto": {"cipher": "aes-128-ctr", "ciphertext": h.chars(64, HEX), "kdf": "scrypt"},
+    keystore = "Library/Ethereum/keystore/UTC--2026-01-02T10-00-00.000000000Z--" + h.chars(40, HEX)
+    h.json(keystore, {
+        "address": h.chars(40, HEX), "crypto": {"cipher": "aes-128-ctr", "ciphertext": h.chars(64, HEX), "kdf": "scrypt", "mac": h.chars(64, HEX)},
         "version": 3})
+    h.expect(keystore, "Ethereum keystore, encrypted with a password", STORED, "protected by its password")
     h.ssh_key(".ssh/id_ed25519")
     h.expect(".ssh/id_ed25519", "SSH key with no passphrase", WORTH, "an unprotected key")
 

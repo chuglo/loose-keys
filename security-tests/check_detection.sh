@@ -21,7 +21,7 @@ else
     set -- cargo test --manifest-path gui/Cargo.toml --locked --lib \
         tests::shared_detection_corpus_matches_manifest -- --exact --nocapture
 fi
-LOOSE_KEYS_DETECTION_CLI="$PWD/target/release/loose-keys" \
+LOOSE_KEYS_DETECTION_CLI="$PWD/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/loose-keys" \
     "$@" >"$work/engine.log" 2>&1 || status=$?
 cat "$work/engine.log"
 test "$status" -eq 0 || exit "$status"

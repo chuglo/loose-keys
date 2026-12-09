@@ -659,29 +659,62 @@ impl Run {
         if self.owned.is_empty() {
             return Ok(json!("no product state created; no cleanup actions needed"));
         }
-        let process = pid(&self.state()?).ok();
+        let (process, state_error) = match self.state() {
+            Ok(state) => (pid(&state).ok(), None),
+            Err(err) => {
+                let state_exists = !matches!(
+                    fs::symlink_metadata(self.store().join("state.json")),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+                );
+                (None, (self.app.is_some() || state_exists).then_some(err))
+            }
+        };
+        let mut failure = None;
         if self
             .app
             .as_mut()
             .is_some_and(|p| p.try_wait().ok().flatten().is_none())
         {
-            self.control("disable")?;
-            wait_for("cleanup unregister and process exit", 20, || {
-                Ok(if let Some(p) = process {
-                    self.stopped(p)?
-                } else {
-                    !self.registered()?
+            if let Err(err) = self.control("disable").and_then(|_| {
+                wait_for("cleanup unregister and process exit", 20, || {
+                    Ok(if let Some(p) = process {
+                        self.stopped(p)?
+                    } else {
+                        !self.registered()?
+                    }
+                    .then_some(()))
+                })
+            }) {
+                failure.get_or_insert(err);
+            }
+            let stop_app = (|| -> Check<()> {
+                let app = self.app.as_mut().ok_or_else(|| fail("test app missing"))?;
+                if app
+                    .try_wait()
+                    .map_err(|_| fail("cannot wait for test app"))?
+                    .is_some()
+                {
+                    return Ok(());
                 }
-                .then_some(()))
-            })?;
-            let app = self.app.as_mut().ok_or_else(|| fail("test app missing"))?;
-            let id = libc::pid_t::try_from(app.id()).map_err(|_| fail("invalid test app PID"))?;
-            // SAFETY: the Child is still running and unreaped; this pid belongs to our app.
-            let code = unsafe { libc::kill(id, libc::SIGTERM) };
-            require(code == 0, "cannot stop test app")?;
-            wait_for("test app exit", 10, || {
-                app.try_wait().map_err(|_| fail("cannot wait for test app"))
-            })?;
+                let id =
+                    libc::pid_t::try_from(app.id()).map_err(|_| fail("invalid test app PID"))?;
+                // SAFETY: the Child is still running and unreaped; this pid belongs to our app.
+                let code = unsafe { libc::kill(id, libc::SIGTERM) };
+                require(code == 0, "cannot stop test app")?;
+                wait_for("test app exit", 10, || {
+                    app.try_wait().map_err(|_| fail("cannot wait for test app"))
+                })?;
+                Ok(())
+            })();
+            if let Err(err) = stop_app {
+                failure.get_or_insert(err);
+            }
+        }
+        if let Some(err) = failure {
+            return Err(err);
+        }
+        if let Some(err) = state_error {
+            return Err(err);
         }
         require(
             !self.registered()?,
@@ -694,18 +727,25 @@ impl Run {
             )?;
         }
         for path in self.owned.iter().rev() {
-            fs::remove_dir_all(path).map_err(|_| fail("cannot remove owned fixture"))?;
+            match fs::remove_dir_all(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(fail("cannot remove owned fixture")),
+            }
         }
-        let mut data = vec![];
-        File::open(self.work.join("app.log"))
-            .map_err(|_| fail("cannot read app log"))?
-            .take(LIMIT + 1)
-            .read_to_end(&mut data)
-            .map_err(|_| fail("cannot read app log"))?;
-        require(
-            data.len() as u64 <= LIMIT && !has_leak(&data, &self.values),
-            "oversized or leaking app log",
-        )?;
+        let log_path = self.work.join("app.log");
+        if self.app.is_some() || fs::symlink_metadata(&log_path).is_ok() {
+            let mut data = vec![];
+            File::open(&log_path)
+                .map_err(|_| fail("cannot read app log"))?
+                .take(LIMIT + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| fail("cannot read app log"))?;
+            require(
+                data.len() as u64 <= LIMIT && !has_leak(&data, &self.values),
+                "oversized or leaking app log",
+            )?;
+        }
         Ok(json!(
             "owned fixtures/state removed; helper unregistered; test app stopped"
         ))
@@ -972,6 +1012,69 @@ pub(crate) fn self_tests() -> Result<()> {
     )?;
     if malformed.status != Some(2) {
         return Err("missing helper arguments must be blocked, not a product failure".into());
+    }
+    let cleanup_work = root.join("cleanup-stop");
+    private_dir(&cleanup_work)?;
+    let mut cleanup_run = Run::new(
+        home.clone(),
+        root.clone(),
+        cleanup_work,
+        String::new(),
+        false,
+    );
+    let owned_dir = home.join("owned-dir");
+    private_dir(&owned_dir)?;
+    cleanup_run.owned.push(owned_dir);
+    cleanup_run.app = Some(
+        Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .map_err(|e| e.to_string())?,
+    );
+    let cleanup_res = cleanup_run.cleanup();
+    let app = cleanup_run.app.as_mut().expect("app child exists");
+    let still_running = app.try_wait().map_err(|e| e.to_string())?.is_none();
+    if still_running {
+        let _ = app.kill();
+        let _ = app.wait();
+        return Err("cleanup must still stop the test app when state or disable fails".into());
+    }
+    if cleanup_res.is_ok() {
+        return Err("cleanup with failed disable/missing state should fail".into());
+    }
+    let leak_work = root.join("cleanup-bad-state");
+    let leak_home = root.join("cleanup-bad-home");
+    private_dir(&leak_work)?;
+    private_dir(&leak_home)?;
+    let mut leak_run = Run::new(
+        leak_home.clone(),
+        root.clone(),
+        leak_work,
+        String::new(),
+        false,
+    );
+    let state_dir = leak_run.store();
+    private_dir(&state_dir)?;
+    let state_file = state_dir.join("state.json");
+    write_private(&state_file, b"{}")?;
+    fs::set_permissions(&state_file, fs::Permissions::from_mode(0o644))
+        .map_err(|e| e.to_string())?;
+    let leak_owned = leak_home.join("owned-dir");
+    private_dir(&leak_owned)?;
+    leak_run.owned.push(leak_owned.clone());
+    let leak_res = leak_run.cleanup();
+    let Err(leak_err) = leak_res else {
+        return Err(
+            "cleanup must fail and preserve owned fixtures when state.json is unsafe".into(),
+        );
+    };
+    if !leak_err.reason.contains("unsafe review state")
+        || fs::symlink_metadata(&leak_owned).is_err()
+    {
+        return Err(format!(
+            "cleanup must reject unsafe state.json before deleting owned fixtures: {}",
+            leak_err.reason
+        ));
     }
     fs::remove_dir_all(root).map_err(|e| e.to_string())?;
     println!("PASS: native helper runner self-tests");

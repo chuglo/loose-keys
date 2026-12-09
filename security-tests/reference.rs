@@ -173,6 +173,9 @@ pub(crate) fn scan(args: &[String]) -> Result<i32> {
         }
     }
     let report = json!({"schema":"loose-keys/report/1","tool_version":"0.0.0-selftest","generated_at":"2026-01-01T00:00:00Z","status":"complete","context":"user","coverage":{"roots":["~"],"excluded_directories":[],"limitations":"Independent security harness reference scanner"},"findings":findings,"not_checked":[]});
+    if args.iter().any(|s| s == "--replace-symlink") {
+        let _ = fs::remove_file(&report_path);
+    }
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -356,7 +359,7 @@ pub(crate) fn selftest(args: &[String]) -> Result<i32> {
         &'a [&'a str],
         &'a [&'a str],
     );
-    let scenarios: [Scenario<'_>; 8] = [
+    let scenarios: [Scenario<'_>; 9] = [
         ("careful-fresh", "careful", &["--validate-report"], &[], &[]),
         (
             "careful-symlink-report",
@@ -370,6 +373,13 @@ pub(crate) fn selftest(args: &[String]) -> Result<i32> {
             ],
             &[],
             &[],
+        ),
+        (
+            "careful-symlink-replaced",
+            "careful",
+            &["--report-mode", "symlink", "--validate-report"],
+            &["--replace-symlink"],
+            &["schema"],
         ),
         (
             "careful-symlink-other-error",

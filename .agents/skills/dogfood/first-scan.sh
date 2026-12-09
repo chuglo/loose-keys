@@ -38,7 +38,6 @@ fi
         sleep 1
         echo '-- Places not checked'
         drive detail
-        drive menu 'Scan Now' > /dev/null 2>&1 || true
     fi
 } > "$OUT/$NAME-overview.txt" 2>&1
 for page in 'Worth Reviewing' 'Stored Sign-ins'; do

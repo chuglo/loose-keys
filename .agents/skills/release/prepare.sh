@@ -19,12 +19,15 @@ fail() {
 [ -f .git ] || fail 'run this in a git worktree'
 : "${TMPDIR:?Set TMPDIR to a scratch folder with no symbolic link in its path}"
 [ "$(cd "$TMPDIR" && pwd -P)" = "${TMPDIR%/}" ] || fail 'TMPDIR must have no symbolic link in its path'
-[ -z "$(git status --porcelain)" ] || fail 'commit the release first; the checks run on the exact commit'
-COMMIT=$(git rev-parse HEAD)
+status=$(git status --porcelain) || fail 'git status failed'
+[ -z "$status" ] || fail 'commit the release first; the checks run on the exact commit'
+COMMIT=$(git rev-parse HEAD) || fail 'git rev-parse HEAD failed'
 LOGS=$(mktemp -d "${TMPDIR%/}/prepare-$(git rev-parse --short HEAD).XXXXXX") || exit 1
 unchanged() {
-    [ "$(git rev-parse HEAD)" = "$COMMIT" ] || fail 'HEAD moved during the checks'
-    [ -z "$(git status --porcelain)" ] || fail 'the tree changed during the checks'
+    head=$(git rev-parse HEAD) || fail 'git rev-parse HEAD failed'
+    [ "$head" = "$COMMIT" ] || fail 'HEAD moved during the checks'
+    status=$(git status --porcelain) || fail 'git status failed'
+    [ -z "$status" ] || fail 'the tree changed during the checks'
 }
 
 printf 'Commit: %s\n' "$COMMIT"

@@ -70,6 +70,8 @@ It works with Chrome, Brave, Edge, Arc, Safari, Firefox, Opera.
 | Cell | Long row |
 |---|---|
 | a | this table row goes on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on and on, yes, yes, yes, yes |
+
+Run `x="` when this command first starts, then check every folder carefully, wait until the second pass ends, save what the third pass reads, `"y` here.
 """,
     "docs/testing/x.md": "# X\n\nHere is a different sentence which rambles on while it names "
                          "an enormous number of unrelated tasks that somebody might attempt, "
@@ -93,6 +95,7 @@ EXPECTED = [
     ("docs/usage.md", 3, "long-sentence"),
     ("docs/usage.md", 3, "stacked-clauses"),
     ("docs/usage.md", 6, "stacked-clauses"),
+    ("docs/usage.md", 16, "stacked-clauses"),
 ]
 
 

@@ -9,7 +9,8 @@ printf '%s\n' "$NEW" | grep -Eq '^0\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' \
     || { printf 'expected a version of the form 0.y.z\n' >&2; exit 1; }
 [ -f gui/macos/Info.plist ] || { printf 'run this from the repository root\n' >&2; exit 1; }
 [ -f .git ] || { printf 'run this in a git worktree\n' >&2; exit 1; }
-[ -z "$(git status --porcelain)" ] || { printf 'commit or preserve existing changes before the bump\n' >&2; exit 1; }
+status=$(git status --porcelain) || { printf 'git status failed\n' >&2; exit 1; }
+[ -z "$status" ] || { printf 'commit or preserve existing changes before the bump\n' >&2; exit 1; }
 OLD=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 printf '%s %s\n' "$NEW" "$OLD" | awk -F '[. ]' '{
     exit !($1 > $4 || ($1 == $4 && ($2 > $5 || ($2 == $5 && $3 > $6))))

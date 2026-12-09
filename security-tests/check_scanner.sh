@@ -10,7 +10,7 @@ case "${2:-}" in
         # Built where BIN points, whatever CARGO_TARGET_DIR or build.target-dir
         # say; the platform check also runs this binary.
         cargo build --locked --release --quiet --target-dir target
-        BIN=$PWD/target/release/loose-keys ;;
+        BIN="$PWD/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/loose-keys" ;;
     /*) BIN=$2 ;;
     *) echo 'the scanner path must be absolute' >&2; exit 2 ;;
 esac

@@ -7,6 +7,28 @@ fail() {
 }
 step() { printf '\n== %s\n' "$*"; }
 guest() { "$TART" exec "$VM" "$@"; }
+GUEST_EXEC_TIMEOUT=${GUEST_EXEC_TIMEOUT:-10}
+guest_timed() {
+    limit=$1
+    shift
+    "$TART" exec "$VM" "$@" &
+    cmd_pid=$!
+    (
+        /bin/sleep "$limit" &
+        sleeper=$!
+        trap 'kill "$sleeper" 2> /dev/null; exit 0' TERM INT HUP
+        wait "$sleeper" 2> /dev/null || exit 0
+        kill "$cmd_pid" 2> /dev/null || exit 0
+        /bin/sleep 1 &
+        sleeper=$!
+        wait "$sleeper" 2> /dev/null && kill -9 "$cmd_pid" 2> /dev/null || true
+    ) >/dev/null 2>&1 &
+    timer_pid=$!
+    if wait "$cmd_pid"; then rc=0; else rc=$?; fi
+    kill "$timer_pid" 2> /dev/null || true
+    wait "$timer_pid" 2> /dev/null || true
+    return "$rc"
+}
 
 # Compare only fixed candidate paths, never paths read from a manifest.
 # This detects accidental changes; the manifest is not a signature.
@@ -81,11 +103,10 @@ start_guest() {
     clone_guest "$1"
     nohup "$TART" run "$VM" --no-graphics --dir="share:$CAND/share:ro" > "$WORK/run.log" 2>&1 &
     GUEST_PID=$!
-    tries=0
-    until guest test -f "$S/repo.tar" > /dev/null 2>&1; do
+    deadline=$(( $(date +%s) + 180 ))
+    until guest_timed "$GUEST_EXEC_TIMEOUT" test -f "$S/repo.tar" > /dev/null 2>&1; do
         kill -0 "$GUEST_PID" 2> /dev/null || fail "VM process exited; see $WORK/run.log"
-        tries=$((tries + 1))
-        [ "$tries" -lt 90 ] || fail "the VM did not answer within three minutes; see $WORK/run.log"
+        [ "$(date +%s)" -lt "$deadline" ] || fail "the VM did not answer within three minutes; see $WORK/run.log"
         sleep 2
     done
 }
@@ -95,9 +116,11 @@ start_guest() {
 unpack_candidate() {
     step 'Copying the candidate in'
     for file in repo.tar security-harness "$ZIP"; do
-        here=$(shasum -a 256 "$CAND/share/$file" | cut -d ' ' -f 1)
-        there=$(guest shasum -a 256 "$S/$file" | cut -d ' ' -f 1)
-        [ "$here" = "$there" ] || fail "$file differs in the guest"
+        here=$(shasum -a 256 "$CAND/share/$file") || fail "could not hash $file"
+        here=${here%% *}
+        there=$(guest shasum -a 256 "$S/$file") || fail "could not hash $file in the guest"
+        there=${there%% *}
+        [ -n "$here" ] && [ "$here" = "$there" ] || fail "$file differs in the guest"
     done
     guest sh -c 'mkdir -p ~/work/target/release/bundle/macos &&
         tar -xf "$1/repo.tar" -C ~/work &&
@@ -109,7 +132,7 @@ unpack_candidate() {
 # Flush the guest's disk before stopping it, or a copy made just before the
 # stop can be lost.
 stop_guest() {
-    guest sync || true
+    guest_timed "$GUEST_EXEC_TIMEOUT" sync > /dev/null 2>&1 || true
     if ! "$TART" stop "$VM" > /dev/null 2>&1; then
         if ! "$TART" list | awk -v vm="$VM" '$2 == vm && $NF == "stopped" { found = 1 } END { exit !found }'; then
             printf 'FAILED: could not stop %s; inspect it before continuing\n' "$VM" >&2

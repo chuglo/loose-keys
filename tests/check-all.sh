@@ -72,7 +72,7 @@ else
     printf '%s\n' 'harness-selftest: skipped, no change since origin/main'
 fi
 check scanner-gate sh security-tests/check_scanner.sh "$RUN/gate"
-check platform sh security-tests/harness.sh platform --binary target/release/loose-keys --work "$RUN/platform"
+check platform sh security-tests/harness.sh platform --binary "target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release/loose-keys" --work "$RUN/platform"
 check bundle sh gui/build-macos.sh
 check bundle-contract node --test gui/tests/bundle-contract.test.js
 check model sh gui/tests/check-model.sh "$RUN/model"

@@ -463,23 +463,26 @@ fn check(args: &[String]) -> Result<i32> {
     );
     if args.iter().any(|s| s == "--validate-report") {
         let meta = fs::symlink_metadata(&report).ok();
-        let problems = if meta.is_some_and(|m| m.is_file()) {
-            validator::validate(
-                &fs::read(&report).map_err(|e| e.to_string())?,
-                Some(&manifest),
-            )?
-        } else if symlink_mode {
+        let problems = if symlink_mode {
+            let intact = meta.is_some_and(|m| m.file_type().is_symlink());
             // The scanner's refusal of an existing name, so that an unrelated
             // error with the same exit status does not pass as a refusal.
             let refused = String::from_utf8_lossy(&output.stderr).lines().any(|line| {
                 line.starts_with("error: not exporting to \"")
                     && line.ends_with("\": file already exists")
             });
-            if refused {
+            if !intact {
+                vec!["pre-placed report symlink was replaced or removed".into()]
+            } else if refused {
                 vec![]
             } else {
                 vec!["export not refused as an existing file".into()]
             }
+        } else if meta.is_some_and(|m| m.is_file()) {
+            validator::validate(
+                &fs::read(&report).map_err(|e| e.to_string())?,
+                Some(&manifest),
+            )?
         } else {
             vec!["no report written".into()]
         };

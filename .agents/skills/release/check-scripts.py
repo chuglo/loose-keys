@@ -481,6 +481,120 @@ class ReleaseScripts(unittest.TestCase):
             self.assertIn("decoy archive", result.stderr)
             self.assertNotIn("clone", record.read_text())
 
+    def test_prepare_and_bump_fail_when_git_status_fails(self):
+        with tempfile.TemporaryDirectory(prefix=f"release-git-status-{os.getpid()}-") as folder:
+            root = Path(folder)
+            repo = root / "repo"
+            (repo / "gui/macos").mkdir(parents=True)
+            (repo / "tests").mkdir()
+            (repo / "gui/macos/Info.plist").write_text("<string>0.2.0</string>\n")
+            (repo / "Cargo.toml").write_text('version = "0.2.0"\n')
+            (repo / "gui/Cargo.toml").write_text('version = "0.2.0"\n')
+            (repo / "README.md").write_text("Version 0.2.0 · MIT licensed\n")
+            (repo / "tests/check-all.sh").write_text('touch "$PWD/ran"\nexit 0\n')
+            env = dict(os.environ, **self.GIT_ENV, TMPDIR=str(root))
+            subprocess.run(["git", "init", "-q"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, env=env, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "-q", "-m", "Synthetic release"],
+                cwd=repo, env=env, check=True,
+            )
+            work = root / "work"
+            subprocess.run(["git", "worktree", "add", "-q", str(work)], cwd=repo, env=env, check=True)
+
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            real_git = shutil.which("git")
+            (bin_dir / "git").write_text(
+                '#!/bin/sh\n'
+                'if [ "${1:-}" = status ]; then echo "mock status error" >&2; exit 128; fi\n'
+                f'exec "{real_git}" "$@"\n'
+            )
+            (bin_dir / "git").chmod(0o700)
+            fail_env = dict(env, PATH=f"{bin_dir}:{os.environ['PATH']}")
+
+            prep = subprocess.run(
+                ["sh", str(HERE / "prepare.sh")],
+                cwd=work, env=fail_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(prep.returncode, 0)
+            self.assertFalse((work / "ran").exists(), "prepare.sh must not run check-all when git status fails")
+            self.assertIn("FAILED: git status failed", prep.stderr)
+            bump = subprocess.run(
+                ["sh", str(HERE / "bump.sh"), "0.2.1"],
+                cwd=work, env=fail_env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(bump.returncode, 0)
+
+    def test_unpack_candidate_fails_when_shasum_fails(self):
+        for case, host_code, guest_code, want in (
+            ("host", 1, 0, "could not hash"),
+            ("guest", 0, 1, "could not hash"),
+        ):
+            with self.subTest(case=case), \
+                    tempfile.TemporaryDirectory(prefix=f"release-shasum-{os.getpid()}-") as folder:
+                root = Path(folder)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                (bin_dir / "shasum").write_text(
+                    f"#!/bin/sh\necho deadbeefdeadbeef\nexit {host_code}\n"
+                )
+                (bin_dir / "shasum").chmod(0o700)
+                (bin_dir / "tart").write_text(
+                    f'#!/bin/sh\ncase "$1 $3" in "exec shasum") exit {guest_code};; esac\nexit 0\n'
+                )
+                (bin_dir / "tart").chmod(0o700)
+                cand = root / "cand"
+                (cand / "share").mkdir(parents=True)
+                env = dict(
+                    os.environ,
+                    PATH=f"{bin_dir}:/usr/bin:/bin",
+                    TART=str(bin_dir / "tart"),
+                    CAND=str(cand),
+                    S="/share",
+                    VM="test-vm",
+                    ZIP="Loose-Keys-0.3.0.zip",
+                    WORK=folder,
+                )
+                result = subprocess.run(
+                    ["sh", "-c", 'set -eu\n. "$1"\nunpack_candidate\n', "check", str(HERE / "guest-lib.sh")],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(want, result.stderr)
+
+    def test_stop_guest_does_not_hang_on_stuck_sync(self):
+        with tempfile.TemporaryDirectory(prefix=f"release-stop-{os.getpid()}-") as folder:
+            root = Path(folder)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            record = root / "calls"
+            (bin_dir / "tart").write_text(
+                '#!/bin/sh\nprintf "%s\\n" "$*" >> "$RECORD"\n'
+                'case "$1 $3" in\n'
+                '  "exec sync") exec /bin/sleep 30;;\n'
+                'esac\nexit 0\n'
+            )
+            (bin_dir / "tart").chmod(0o700)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}:/usr/bin:/bin",
+                TART=str(bin_dir / "tart"),
+                RECORD=str(record),
+                CAND=folder,
+                VM="test-owned",
+                WORK=folder,
+                S="/share",
+                GUEST_EXEC_TIMEOUT="1",
+            )
+            result = subprocess.run(
+                ["sh", "-c", 'set -eu\n. "$1"\nstop_guest\n', "check", str(HERE / "guest-lib.sh")],
+                env=env, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("stop test-owned", record.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

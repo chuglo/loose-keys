@@ -204,7 +204,14 @@ pub(crate) fn generate(out: &Path, large_mib: usize, bomb_mib: usize) -> Result<
     );
     let mut aws = String::new();
     for profile in ["default", "declared-canary"] {
-        let key = format!("AKIA{}", random("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)?);
+        let key = b.secret(
+            format!(
+                "{}{}",
+                concat!("AK", "IA"),
+                random("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 16)?
+            ),
+            4,
+        );
         let secret = b.secret(random(ALNUM, 40)?, 0);
         aws.push_str(&format!(
             "[{profile}]\naws_access_key_id = {key}\naws_secret_access_key = {secret}\n\n"

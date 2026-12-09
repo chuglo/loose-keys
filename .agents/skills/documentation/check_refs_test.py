@@ -18,7 +18,7 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check_refs.py
 
 FILES = {
     "src/main.rs": 'const USAGE: &str = "  --limits  also print limits";\n'
-                   "fn real_fn() {}\nstruct ReadTurns;\n"
+                   "fn real_fn() {}\nfn prefix_only_name() {}\nstruct ReadTurns;\n"
                    'const SKIPPED: &str = ".cache/tool";\nconst GAP: &str = "scan-limit";\n',
     "tools/run.sh": '#!/bin/sh\n# reads src/main.rs\ncase "$1" in --work) ;; esac\n',
     "tools/parse.rs": 'if arg == "--binary" {}\n',
@@ -66,6 +66,7 @@ Alone: `scan --limits` holds and `scan --gone` does not.
 [Deleted](docs/old.md) but not committed.
 Options: `--limits` holds, `--into <VM>` was never ours, `--old-opt PATH` was removed.
 `staged_fn` and `--dropped` were removed but not committed.
+A word `prefix_only` that never existed alone holds.
 """
 
 EXPECTED = [

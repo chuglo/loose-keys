@@ -52,12 +52,17 @@ var child: Process?
 var outcome: Int32 = 0
 var questionWorded = true
 func unanswered() throws {
-    let state = home.appendingPathComponent("Library/Application Support/dev.loosekeys.desktop/state.json")
+    let dir = home.appendingPathComponent("Library/Application Support/dev.loosekeys.desktop")
+    let state = dir.appendingPathComponent("state.json")
     if files.fileExists(atPath: state.path) {
         guard let json = try JSONSerialization.jsonObject(with: Data(contentsOf: state)) as? [String: Any],
               json["update_check"] == nil || json["update_check"] is NSNull else {
             try fail("quitting answered update consent")
         }
+    }
+    let answer = dir.appendingPathComponent("update-check.json")
+    if files.fileExists(atPath: answer.path) {
+        try fail("quitting wrote update-check.json")
     }
 }
 func launch(_ name: String) throws -> (Process, AXUIElement) {
@@ -137,7 +142,7 @@ do {
             key(12, flags: .maskCommand)
         }
         try wait("unanswered update consent permits \(method) quit") { !process.isRunning }
-        guard process.terminationStatus == 0 else { try fail("app did not exit normally") }
+        guard process.terminationReason == .exit && process.terminationStatus == 0 else { try fail("app did not exit normally") }
         try unanswered()
         print("PASS: \(method) quit exits normally without answering update consent")
     }
