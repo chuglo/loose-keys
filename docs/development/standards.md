@@ -1637,8 +1637,8 @@ unverified.
 ### Disk image packaging
 
 `gui/package-dmg.sh` copies the signed build into a compressed, read-only
-HFS+ disk image with an `/Applications` shortcut and English/Spanish install
-instructions. It uses macOS tools, adds no dependency, starts no app, and
+HFS+ disk image with an `/Applications` shortcut. It uses macOS tools, adds
+no dependency, starts no app, and
 never writes to Applications. A private temporary staging directory is
 removed on exit; an existing output image is refused.
 See [disk image checks](../testing/local-verification.md#installer-disk-image)

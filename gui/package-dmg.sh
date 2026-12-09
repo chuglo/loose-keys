@@ -16,13 +16,6 @@ trap 'rm -rf "$STAGE"' EXIT
 trap 'exit 1' HUP INT TERM
 /usr/bin/ditto "$APP" "$STAGE/Loose Keys.app"
 ln -s /Applications "$STAGE/Applications"
-cat > "$STAGE/How to install.txt" <<'TEXT'
-Drag Loose Keys to Applications.
-Then eject this disk and open Loose Keys from Applications.
-
-Arrastra Loose Keys a Aplicaciones.
-Después expulsa este disco y abre Loose Keys desde Aplicaciones.
-TEXT
 /usr/bin/hdiutil create -volname 'Loose Keys' -srcfolder "$STAGE" \
     -fs HFS+ -format UDZO "$OUT"
 /usr/bin/hdiutil verify "$OUT"
