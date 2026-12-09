@@ -3,7 +3,7 @@
 //! on the item, applied when deciding what to bring to the person's attention.
 use crate::fsutil;
 use crate::report::{Finding, Report};
-use crate::scan::Want;
+use crate::scan::{Observed, Want};
 use serde::{Deserialize, Serialize};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -846,7 +846,7 @@ impl Review {
     pub fn merge(
         &mut self,
         report: &Report,
-        recheck: impl Fn(&Item, Want) -> Option<Still>,
+        recheck: impl Fn(&Item, Want) -> Option<Vec<Observed>>,
     ) -> bool {
         self.merge_observed(report, self.check_generation, recheck)
     }
@@ -855,7 +855,7 @@ impl Review {
         &mut self,
         report: &Report,
         started_at: u64,
-        recheck: impl Fn(&Item, Want) -> Option<Still>,
+        recheck: impl Fn(&Item, Want) -> Option<Vec<Observed>>,
     ) -> bool {
         let checked_again;
         let report = if started_at != self.check_generation {
@@ -865,9 +865,12 @@ impl Review {
             report
         };
         self.check_generation = self.check_generation.saturating_add(1);
-        self.resolve(report, |item| recheck(item, Want::Review));
+        let resolve_check = |item: &Item, want: Want| -> Option<Still> {
+            recheck(item, want).map(|v| v.into_iter().map(|o| (o.identity, o.secret)).collect())
+        };
+        self.resolve(report, |item| resolve_check(item, Want::Review));
         let new = self.ingest(report);
-        self.resolve_stored(report, |item| recheck(item, Want::Stored));
+        self.resolve_stored(report, |item| resolve_check(item, Want::Stored));
         self.ingest_stored(report);
         new
     }
@@ -1370,7 +1373,7 @@ mod tests {
 
     /// What reading a file again finds when it has not changed since the
     /// report's scan read it: what the report lists there of the kind asked.
-    fn as_reported(report: &Report) -> impl Fn(&Item, Want) -> Option<Still> + '_ {
+    fn as_reported(report: &Report) -> impl Fn(&Item, Want) -> Option<Vec<Observed>> + '_ {
         |item, want| {
             let kind = match want {
                 Want::Review => "review",
@@ -1380,7 +1383,13 @@ mod tests {
             let there = there.filter(|f| f.rule == item.rule && f.path == item.path);
             Some(
                 there
-                    .map(|f| (f.identity().map(str::to_string), f.secret.clone()))
+                    .map(|f| Observed {
+                        identity: f.identity().map(str::to_string),
+                        secret: f.secret.clone(),
+                        fingerprint: f.fingerprint.clone(),
+                        shared: f.shared,
+                        token_type: f.token_type,
+                    })
                     .collect(),
             )
         }
@@ -1854,8 +1863,26 @@ mod tests {
         const R: &str = "secret.service-token";
         const P: &str = "~/notes.txt";
         let at = |digest| (R, P, Some("Synthetic token"), Some(digest));
-        let there = |digests: &[&str]| -> Option<Still> {
-            let value = |d: &&str| (Some("Synthetic token".to_string()), Some(d.to_string()));
+        let obs = |still: Still| -> Vec<Observed> {
+            still
+                .into_iter()
+                .map(|(identity, secret)| Observed {
+                    identity,
+                    secret,
+                    fingerprint: None,
+                    shared: false,
+                    token_type: None,
+                })
+                .collect()
+        };
+        let there = |digests: &[&str]| -> Option<Vec<Observed>> {
+            let value = |d: &&str| Observed {
+                identity: Some("Synthetic token".to_string()),
+                secret: Some(d.to_string()),
+                fingerprint: None,
+                shared: false,
+                token_type: None,
+            };
             Some(digests.iter().map(value).collect())
         };
         let open = |state: &Review| -> Vec<String> {
@@ -1883,9 +1910,9 @@ mod tests {
         let unknown: Still = vec![(Some("Synthetic token".into()), None)];
         let many: Still = (0..HITS_PER_FILE)
             .map(|n| (Some(format!("subject-{n}")), Some(format!("digest-{n}"))))
-            .chain(there(&["digest-a"]).unwrap())
+            .chain([(Some("Synthetic token".into()), Some("digest-a".into()))])
             .collect();
-        for still in [None, Some(unknown), Some(many)] {
+        for still in [None, Some(obs(unknown)), Some(obs(many))] {
             state.merge(&older, |_, _| still.clone());
             assert_eq!(open(&state), ["digest-a", "digest-b"]);
         }
@@ -1913,6 +1940,26 @@ mod tests {
         // might have replaced stays open.
         state.ingest(&found(&[at("digest-d")]));
         assert_eq!(open(&state), ["digest-c", "digest-b", "digest-d"]);
+    }
+
+    #[test]
+    fn an_overlapping_scan_keeps_a_new_secret_at_a_saved_place_when_recheck_is_unknown() {
+        const R: &str = "secret.service-token";
+        const P: &str = "~/notes.txt";
+        let at = |digest| (R, P, Some("Synthetic token"), Some(digest));
+        let mut state = Review::default();
+        state.ingest(&found(&[at("digest-a")]));
+        let older_gen = state.check_generation;
+        state.check_generation += 1;
+        // Another scan observed a brand-new secret at the same place, while an
+        // unrelated check bumped `check_generation` and recheck returns None.
+        assert!(state.merge_observed(&found(&[at("digest-b")]), older_gen, |_, _| None));
+        let secrets: Vec<_> = state
+            .items
+            .iter()
+            .filter_map(|i| i.secret.as_deref())
+            .collect();
+        assert_eq!(secrets, ["digest-a", "digest-b"]);
     }
 
     #[test]
@@ -2043,6 +2090,18 @@ mod tests {
         const R: &str = "secret.service-token";
         const P: &str = "~/notes.txt";
         let at = |digest| (R, P, Some("Synthetic token"), Some(digest));
+        let obs = |still: Still| -> Vec<Observed> {
+            still
+                .into_iter()
+                .map(|(identity, secret)| Observed {
+                    identity,
+                    secret,
+                    fingerprint: None,
+                    shared: false,
+                    token_type: None,
+                })
+                .collect()
+        };
         let there = |digests: &[&str]| -> Option<Still> {
             let value = |d: &&str| (Some("Synthetic token".to_string()), Some(d.to_string()));
             Some(digests.iter().map(value).collect())
@@ -2074,19 +2133,19 @@ mod tests {
             Some(many),
             there(&["digest-a", "digest-b"]),
         ] {
-            state.merge(&elsewhere, |_, _| still.clone());
+            state.merge(&elsewhere, |_, _| still.clone().map(obs));
             assert_eq!(open(&state), ["digest-a", "digest-b"]);
         }
         // Read again, the file holds the new value alone: the old one is
         // fixed, and the one that is there stays open.
-        assert!(!state.merge(&elsewhere, |_, _| there(&["digest-b"])));
+        assert!(!state.merge(&elsewhere, |_, _| there(&["digest-b"]).map(obs)));
         assert_eq!(open(&state), ["digest-b"]);
         assert_eq!(state.items.len(), 2);
         // What was agreed about the place still stands for what is there.
         let kept = state.decision(&state.items[1], 200).map(|d| d.reason);
         assert_eq!(kept, Some(Reason::Kept));
         // That one is taken out too.
-        state.merge(&elsewhere, |_, _| there(&[]));
+        state.merge(&elsewhere, |_, _| there(&[]).map(obs));
         assert!(open(&state).is_empty());
         // An item stored with no value to go by cannot be told from what is
         // there now, whatever value that has.

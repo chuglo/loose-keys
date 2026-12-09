@@ -6,6 +6,9 @@
 
 @interface FakeLoginService : NSObject
 @property SMAppServiceStatus status;
+@property BOOL registerResult;
+@property SMAppServiceStatus registerStatus;
+@property NSInteger registerErrorCode;
 @property(copy) void (^completion)(NSError *);
 @property BOOL usedCompletion;
 + (instancetype)agentServiceWithPlistName:(NSString *)name;
@@ -24,7 +27,13 @@ static dispatch_semaphore_t invoked;
 @implementation FakeLoginService
 + (instancetype)agentServiceWithPlistName:(NSString *)name { return agent; }
 + (instancetype)mainAppService { return mainApp; }
-- (BOOL)registerAndReturnError:(NSError **)error { self.status = SMAppServiceStatusEnabled; return YES; }
+- (BOOL)registerAndReturnError:(NSError **)error {
+    self.status = self.registerStatus;
+    if (!self.registerResult && error) {
+        *error = [NSError errorWithDomain:NSCocoaErrorDomain code:self.registerErrorCode userInfo:nil];
+    }
+    return self.registerResult;
+}
 - (BOOL)unregisterAndReturnError:(NSError **)error {
     self.status = SMAppServiceStatusNotRegistered;
     dispatch_semaphore_signal(invoked);
@@ -47,6 +56,8 @@ static void fresh(FakeLoginService *__strong *target, SMAppServiceStatus status)
     agent = [FakeLoginService new];
     mainApp = [FakeLoginService new];
     agent.status = mainApp.status = status;
+    agent.registerResult = mainApp.registerResult = YES;
+    agent.registerStatus = mainApp.registerStatus = SMAppServiceStatusEnabled;
     service = *target;
     other = service == agent ? mainApp : agent;
 }
@@ -108,6 +119,33 @@ static void checkRegister(unsigned char (*set)(bool), unsigned char (*status)(vo
     // Each status reads its own service.
     other.status = SMAppServiceStatusRequiresApproval;
     assert(status() == 2);
+
+    // RequiresApproval returns NO with kSMErrorLaunchDeniedByUser, yet preserves 3.
+    fresh(target, SMAppServiceStatusNotRegistered);
+    service.registerResult = NO;
+    service.registerStatus = SMAppServiceStatusRequiresApproval;
+    service.registerErrorCode = kSMErrorLaunchDeniedByUser;
+    assert(set(true) == 3 && service.status == SMAppServiceStatusRequiresApproval);
+
+    // AlreadyRegistered returns NO with kSMErrorAlreadyRegistered, preserving 2.
+    fresh(target, SMAppServiceStatusEnabled);
+    service.registerResult = NO;
+    service.registerStatus = SMAppServiceStatusEnabled;
+    service.registerErrorCode = kSMErrorAlreadyRegistered;
+    assert(set(true) == 2 && service.status == SMAppServiceStatusEnabled);
+
+    // Real registration errors return 4 even when the service status looks enabled or unregistered.
+    fresh(target, SMAppServiceStatusNotRegistered);
+    service.registerResult = NO;
+    service.registerStatus = SMAppServiceStatusNotRegistered;
+    service.registerErrorCode = kSMErrorInvalidSignature;
+    assert(set(true) == 4);
+
+    fresh(target, SMAppServiceStatusEnabled);
+    service.registerResult = NO;
+    service.registerStatus = SMAppServiceStatusEnabled;
+    service.registerErrorCode = kSMErrorInvalidSignature;
+    assert(set(true) == 4);
 }
 
 int main(void) {

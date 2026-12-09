@@ -179,3 +179,81 @@ fn an_item_in_a_folder_left_unopened_is_not_fixed() {
         "the unchanged file was marked fixed"
     );
 }
+
+#[test]
+fn an_overlapping_scan_does_not_overwrite_a_newer_fingerprint_or_break_a_decision() {
+    let notes = Notes::new("overlap-stale-fingerprint", "");
+    std::fs::remove_file(notes.0.join("notes.txt")).unwrap();
+    let export = notes.0.join("export.csv");
+    std::fs::write(
+        &export,
+        "url,username,password\nhttps://a.example,alice,synthetic-v1\n",
+    )
+    .unwrap();
+    let mut state = review::Review::default();
+    let started_at = state.check_generation;
+    let older = notes.scan();
+
+    std::fs::write(
+        &export,
+        "url,username,password\nhttps://a.example,alice,synthetic-version-2\n",
+    )
+    .unwrap();
+    assert!(notes.save(&mut state, &notes.scan()));
+    let id = state.items[0].id;
+    let newer_fp = state.items[0].fingerprint.clone();
+    state
+        .decide(id, review::Reason::NotACredential, now(), "then".into())
+        .unwrap();
+
+    assert!(!notes.save_observed(&mut state, &older, started_at));
+    assert_eq!(state.items[0].fingerprint, newer_fp);
+    assert!(state.decision(&state.items[0], now()).is_some());
+}
+
+#[test]
+fn an_overlapping_scan_does_not_reintroduce_stale_shared_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let tok = token('A');
+    let notes = Notes::new("overlap-stale-shared", &tok);
+    let file = notes.0.join("notes.txt");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut state = review::Review::default();
+    let started_at = state.check_generation;
+    let older = notes.scan();
+
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(notes.save(&mut state, &notes.scan()));
+    let id = state.items[0].id;
+    assert!(!state.items[0].shared);
+    state
+        .decide(id, review::Reason::Kept, now(), "then".into())
+        .unwrap();
+
+    assert!(!notes.save_observed(&mut state, &older, started_at));
+    assert!(!state.items[0].shared);
+    assert!(state.decision(&state.items[0], now()).is_some());
+}
+
+#[test]
+fn an_overlapping_scan_rejects_a_stale_token_type() {
+    let tok = token('A');
+    let notes = Notes::new("overlap-stale-token-type", &tok);
+    let mut older = notes.scan();
+    let mut state = review::Review::default();
+    let started_at = state.check_generation;
+
+    // Simulate a same-secret/same-path item already saved under the current token_type,
+    // while an overlapping scan carries an older token_type string.
+    let mut current = notes.scan();
+    current.findings[0].token_type = Some("New token type");
+    assert!(notes.save(&mut state, &current));
+    let id = state.items[0].id;
+    state
+        .decide(id, review::Reason::Kept, now(), "then".into())
+        .unwrap();
+
+    older.findings[0].token_type = Some("Old token type");
+    assert!(!notes.save_observed(&mut state, &older, started_at));
+    assert_eq!(state.items[0].token_type.as_deref(), Some("New token type"));
+}

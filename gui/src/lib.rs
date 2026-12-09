@@ -335,13 +335,12 @@ fn monitor_status(app: &App) -> MonitorView {
 }
 
 fn set_monitoring(app: &App, enabled: bool, paused: bool) -> Answer<()> {
-    // SAFETY: takes no argument and touches no memory of ours.
-    let status = unsafe { ch_login_status() };
     set_monitoring_with_login(
         app,
         enabled,
         paused,
-        status,
+        // SAFETY: takes no argument and touches no memory of ours.
+        || unsafe { ch_login_status() },
         |on| {
             // SAFETY: the bridge takes a bool and borrows no Rust memory.
             unsafe { ch_login_set(on) }
@@ -361,7 +360,7 @@ fn set_monitoring_with_login(
     app: &App,
     enabled: bool,
     paused: bool,
-    mut status: u8,
+    login_status: impl FnOnce() -> u8,
     mut set_login: impl FnMut(bool) -> u8,
     app_status: impl FnOnce() -> u8,
     set_app_login: impl FnMut(bool) -> u8,
@@ -382,6 +381,7 @@ fn set_monitoring_with_login(
         state.paused = paused;
         (was_enabled, !state.menu_bar_off)
     })?;
+    let mut status = login_status();
     let helper = 'helper: {
         // Registration survives a state reset or a launchctl bootout. New consent
         // refreshes an already-approved registration; it is not proof that the
@@ -1715,7 +1715,7 @@ fn still_there(
     want: scan::Want,
     rechecks: &scan::Rechecks<'_>,
     skip: &[PathBuf],
-) -> Option<review::Still> {
+) -> Option<Vec<scan::Observed>> {
     let path = recheck_path(&item.path, Some(home))?;
     if !skip.is_empty() {
         let spelled = scan::saved_path(&path, home);
@@ -1728,7 +1728,7 @@ fn still_there(
         }
     }
     let digest = |rule: &str, bytes: &[u8], shared| material_fingerprint(rule, key, bytes, shared);
-    rechecks.identities(&item.rule, &path, item.mount, &digest, want)
+    rechecks.observed(&item.rule, &path, item.mount, &digest, want)
 }
 
 #[cfg(test)]
@@ -2092,7 +2092,7 @@ mod tests {
             &app,
             true,
             false,
-            2,
+            || 2,
             |on| {
                 calls.push(on);
                 if on {
@@ -2116,7 +2116,7 @@ mod tests {
             &app,
             true,
             true,
-            2,
+            || 2,
             |on| {
                 calls.push(on);
                 2
@@ -2160,7 +2160,7 @@ mod tests {
                 &app,
                 enabled,
                 false,
-                status,
+                || status,
                 |on| {
                     calls.push(on);
                     answers.next().expect("no extra native operation")
@@ -2195,7 +2195,7 @@ mod tests {
             &app,
             true,
             false,
-            1,
+            || 1,
             |_| 2,
             || 1,
             |on| {
@@ -2493,7 +2493,7 @@ mod tests {
             &app,
             true,
             false,
-            1,
+            || 1,
             |_| 2,
             || 1,
             |on| {
@@ -2532,7 +2532,7 @@ mod tests {
             &app,
             true,
             true,
-            2,
+            || 2,
             |_| 2,
             || 2,
             |on| {
@@ -2546,7 +2546,7 @@ mod tests {
             &app,
             false,
             false,
-            2,
+            || 2,
             |_| 1,
             || 2,
             |on| {
@@ -2559,12 +2559,12 @@ mod tests {
         calls.clear();
 
         // The helper's failure is the one reported, though the app's change worked.
-        set_monitoring_with_login(&app, true, false, 1, |_| 2, || 1, |_| 2).unwrap();
+        set_monitoring_with_login(&app, true, false, || 1, |_| 2, || 1, |_| 2).unwrap();
         let helper = set_monitoring_with_login(
             &app,
             false,
             false,
-            2,
+            || 2,
             |_| 4,
             || 2,
             |on| {
@@ -2576,7 +2576,7 @@ mod tests {
         assert_eq!(calls, [false], "the app's login item is still removed");
         assert!(helper.contains("background helper"), "{helper}");
         let login =
-            set_monitoring_with_login(&app, true, false, 1, |_| 2, || 1, |_| 4).unwrap_err();
+            set_monitoring_with_login(&app, true, false, || 1, |_| 2, || 1, |_| 4).unwrap_err();
         assert!(login.contains("Login Items"), "{login}");
         assert!(app.store.as_ref().unwrap().read().unwrap().monitoring);
         std::fs::remove_dir_all(home).unwrap();
@@ -2643,7 +2643,7 @@ mod tests {
             &app,
             true,
             false,
-            1,
+            || 1,
             |_| 2,
             || 1,
             |_| panic!("no login item without the menu bar"),
@@ -2679,7 +2679,7 @@ mod tests {
             let (finished, done) = mpsc::channel();
             let checks = scope.spawn(move || {
                 let result =
-                    set_monitoring_with_login(app, false, false, 2, |_| 1, registered_now, fake);
+                    set_monitoring_with_login(app, false, false, || 2, |_| 1, registered_now, fake);
                 finished.send(()).unwrap();
                 result
             });
@@ -2711,7 +2711,7 @@ mod tests {
             &app,
             true,
             false,
-            1,
+            || 1,
             |_| 2,
             || 1,
             |_| panic!("no login item without the menu bar"),
@@ -2745,7 +2745,7 @@ mod tests {
                     app,
                     false,
                     false,
-                    registered_now(),
+                    registered_now,
                     fake,
                     || 1,
                     |_| panic!("no login item without the menu bar"),
@@ -2765,6 +2765,71 @@ mod tests {
             registered.load(Ordering::SeqCst),
             1,
             "with background checks off, the helper is not left registered"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn set_monitoring_reads_helper_status_under_the_login_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let _alone = one_scan();
+        let (home, app) = engine("set-monitoring-helper-lock");
+        update_state(&app, |state| state.menu_bar_off = true).unwrap();
+        let registered = AtomicU8::new(1);
+        let fake = |on: bool| {
+            let status = if on { 2 } else { 1 };
+            registered.store(status, Ordering::SeqCst);
+            status
+        };
+        let (app, registered_now) = (&app, || registered.load(Ordering::SeqCst));
+        let (reached, at_call) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            // Turning checks on holds `app_login` while macOS registers the helper...
+            let enable = scope.spawn(move || {
+                set_monitoring_with_login(
+                    app,
+                    true,
+                    false,
+                    registered_now,
+                    move |on| {
+                        reached.send(()).unwrap();
+                        gate.recv().unwrap();
+                        fake(on)
+                    },
+                    || 1,
+                    |_| panic!("no login item without the menu bar"),
+                )
+            });
+            at_call
+                .recv_timeout(Duration::from_secs(10))
+                .expect("turning checks on asks macOS to register the helper");
+            // ...while turning checks off arrives before registration finishes.
+            let (finished, done) = mpsc::channel();
+            let disable = scope.spawn(move || {
+                let result = set_monitoring_with_login(
+                    app,
+                    false,
+                    false,
+                    registered_now,
+                    fake,
+                    || 1,
+                    |_| panic!("no login item without the menu bar"),
+                );
+                finished.send(()).unwrap();
+                result
+            });
+            let _ = done.recv_timeout(Duration::from_millis(200));
+            release.send(()).unwrap();
+            enable.join().unwrap().unwrap();
+            disable.join().unwrap().unwrap();
+        });
+        assert!(!app.store.as_ref().unwrap().read().unwrap().monitoring);
+        assert_eq!(
+            registered.load(Ordering::SeqCst),
+            1,
+            "with background checks off, the helper must be unregistered"
         );
         std::fs::remove_dir_all(home).unwrap();
     }
@@ -5492,7 +5557,7 @@ mod tests {
             state.merge_observed(report, started_at, |item, want| {
                 let path = recheck_path(&item.path, Some(&self.0))?;
                 let never = || false;
-                scan::recheck_identities(
+                scan::recheck_observed(
                     &item.rule, &path, &self.0, item.mount, &stand_in, want, &never,
                 )
             })

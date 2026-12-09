@@ -373,6 +373,28 @@ fn completed_overlap_does_not_repeat_header_reads() {
     assert!(s.traversal.completed.contains_key(&f.0));
 }
 
+#[test]
+fn interrupted_visit_with_existing_gap_is_not_cached_as_complete() {
+    let f = Fixture::new("interrupted-visit-full-gaps");
+    let sub = f.0.join("sub");
+    files(&sub, 9);
+    fs::write(
+        sub.join("z_key.pem"),
+        concat!("-----BEGIN RSA ", "PRIVATE KEY-----\nsynthetic\n"),
+    )
+    .unwrap();
+    let mut s = Scan::new(&f.0, None, Some(Arc::new(AtomicBool::new(false))), None, 3);
+    for n in 0..MAX_GAPS {
+        s.list_gap(&f.0.join(format!("gap-{n}")), "unreadable");
+    }
+    assert_eq!(s.not_checked.len(), MAX_GAPS);
+    s.discover(&f.0, vec![(f.0.clone(), 0)]);
+    assert!(!s.traversal.completed.contains_key(&sub));
+    s.traversal.remaining = 100;
+    s.discover(&sub, vec![(sub.clone(), 0)]);
+    assert_eq!(paths(&s), ["~/sub/z_key.pem"]);
+}
+
 fn files(dir: &Path, count: usize) {
     fs::create_dir_all(dir).unwrap();
     for i in 0..count {
@@ -1829,6 +1851,34 @@ fn a_folder_of_records_is_resumed_at_the_file_it_had_reached() {
         ]
     );
     assert!(slices >= 4, "{slices} slices");
+}
+
+#[test]
+fn resumed_record_step_before_first_file_does_not_skip_files_when_skip_list_is_nonempty() {
+    let f = Fixture::new("records-resume-before-first-with-skip");
+    let token = format!("hf{}{}", "_", "abcdefghijABCDEFGHIJabcdefghijABCD");
+    let sessions = f.0.join(".claude/sessions");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(f.0.join("ignored")).unwrap();
+    // Filename "0001.jsonl" sorts before the directory's own name "sessions".
+    fs::write(sessions.join("0001.jsonl"), record(&token)).unwrap();
+    let step = Step::Records {
+        rule: "secret.agent-record",
+        dir: sessions.clone(),
+        depth: 1,
+        after: Some(sessions),
+    };
+    let (r, left) = Scan::sweep(
+        &f.0,
+        &[f.0.join("ignored")],
+        Some(vec![step]),
+        limits(1000),
+        Arc::new(AtomicBool::new(false)),
+        |_, _, _| String::new(),
+    );
+    assert!(left.is_empty());
+    let paths: Vec<_> = r.findings.iter().map(|x| x.path.as_str()).collect();
+    assert_eq!(paths, ["~/.claude/sessions/0001.jsonl"]);
 }
 
 fn rules_at<'a>(s: &'a Scan, path: &str) -> Vec<&'a str> {
@@ -3855,6 +3905,92 @@ fn a_recheck_reads_a_file_as_the_rule_that_names_it() {
 }
 
 #[test]
+fn recheck_of_replaced_discovered_kubeconfig_gcp_and_bitwarden_resolves() {
+    let f = Fixture::new("recheck-discovery-candidate");
+    put(
+        &f.0,
+        "Downloads/k8s.yaml",
+        b"apiVersion: apps/v1\nkind: Deployment\nspec:\n  template:\n    spec:\n      containers: []\n      token: synthetic-only\n",
+    );
+    assert_eq!(
+        recheck(
+            "dev.kube.inline-credentials",
+            &f.0.join("Downloads/k8s.yaml"),
+            &f.0,
+            None,
+        ),
+        Some(vec![])
+    );
+
+    put(
+        &f.0,
+        "Downloads/k8s.json",
+        b"{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"verb\":\"get\"}\n{\"kind\":\"Event\",\"apiVersion\":\"audit.k8s.io/v1\",\"verb\":\"list\"}\n",
+    );
+    assert_eq!(
+        recheck(
+            "dev.kube.inline-credentials",
+            &f.0.join("Downloads/k8s.json"),
+            &f.0,
+            None,
+        ),
+        Some(vec![])
+    );
+
+    put(&f.0, "Downloads/sa.json", b"removed\n");
+    assert_eq!(
+        recheck(
+            "dev.gcp.service-account-key",
+            &f.0.join("Downloads/sa.json"),
+            &f.0,
+            None,
+        ),
+        Some(vec![])
+    );
+
+    put(&f.0, "Downloads/bw.json", b"removed\n");
+    assert_eq!(
+        recheck(
+            "export.password-bitwarden-json",
+            &f.0.join("Downloads/bw.json"),
+            &f.0,
+            None,
+        ),
+        Some(vec![])
+    );
+}
+
+#[test]
+fn recheck_of_envrc_and_discovered_kubeconfig_does_not_duplicate_hits() {
+    let f = Fixture::new("recheck-no-duplicate-forms");
+    put(&f.0, "proj/.envrc", b"API_TOKEN=synthetic-only-value\n");
+    assert_eq!(
+        recheck(
+            "secret.env-assignment",
+            &f.0.join("proj/.envrc"),
+            &f.0,
+            None
+        ),
+        Some(vec![Some("API_TOKEN".to_string())])
+    );
+
+    put(
+        &f.0,
+        "Downloads/k8s.yaml",
+        b"apiVersion: v1\nclusters:\n- cluster:\n    server: https://k8s.example.invalid\n  name: fixture\nkind: Config\nusers:\n- name: fixture\n  user:\n    token: synthetic-only\n",
+    );
+    assert_eq!(
+        recheck(
+            "dev.kube.inline-credentials",
+            &f.0.join("Downloads/k8s.yaml"),
+            &f.0,
+            None,
+        ),
+        Some(vec![None])
+    );
+}
+
+#[test]
 fn a_recheck_of_a_record_sees_what_the_scan_saw() {
     let f = Fixture::new("recheck-record");
     let repeated = format!("gh{}_{}", "p", "0123456789abcdefghijABCDEFGHIJ012345");
@@ -5456,4 +5592,25 @@ fn a_token_in_a_tool_s_own_sign_in_file_is_listed_once() {
         None,
     );
     assert_eq!(kept.map(|still| still.len()), Some(1));
+}
+
+#[test]
+fn service_token_past_4kib_is_still_found_on_recheck() {
+    let f = Fixture::new("service-token-past-head");
+    let tok = format!(
+        "{}{}",
+        concat!("gh", "u_"),
+        "0123456789abcdefghijABCDEFGHIJ012345"
+    );
+    let padding = "x".repeat(5000);
+    let path = f.0.join("notes/long.txt");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, format!("{padding}\ntoken: {tok}\n")).unwrap();
+
+    let kept = recheck("secret.service-token", &path, &f.0, None);
+    assert_eq!(
+        kept.map(|still| still.len()),
+        Some(1),
+        "discovered file with a service token past 4 KiB must stay open on recheck"
+    );
 }

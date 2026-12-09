@@ -127,18 +127,28 @@ impl Step {
     /// A saved cursor can still name a renamed parent by its old spelling.
     /// Keep its last entry under the folder we will list in this slice.
     fn on_disk(self, home: &Path) -> Self {
-        let cursor = |dir: &Path, after: PathBuf| {
-            after
-                .file_name()
-                .map_or_else(|| after.clone(), |name| dir.join(name))
+        let cursor = |old: &Path, dir: &Path, after: PathBuf| {
+            // `tree_from` checkpoints `after == dir` when stopped before the
+            // first file; joining its own folder name would skip entries.
+            if after == old {
+                dir.to_path_buf()
+            } else {
+                after
+                    .file_name()
+                    .map_or_else(|| after.clone(), |name| dir.join(name))
+            }
         };
         match self {
             Self::Known(_) => self,
             Self::Folder(dir, depth) => Self::Folder(saved_path(&dir, home), depth),
             Self::Rest { dir, depth, after } => {
-                let dir = saved_path(&dir, home);
-                let after = cursor(&dir, after);
-                Self::Rest { dir, depth, after }
+                let spelled = saved_path(&dir, home);
+                let after = cursor(&dir, &spelled, after);
+                Self::Rest {
+                    dir: spelled,
+                    depth,
+                    after,
+                }
             }
             Self::Records {
                 rule,
@@ -146,11 +156,11 @@ impl Step {
                 depth,
                 after,
             } => {
-                let dir = saved_path(&dir, home);
-                let after = after.map(|p| cursor(&dir, p));
+                let spelled = saved_path(&dir, home);
+                let after = after.map(|p| cursor(&dir, &spelled, p));
                 Self::Records {
                     rule,
-                    dir,
+                    dir: spelled,
                     depth,
                     after,
                 }

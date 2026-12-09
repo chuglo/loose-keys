@@ -241,10 +241,16 @@ mod tests {
 
     /// What reading a key file again finds when others can or cannot read
     /// it now: something of the kind asked about, or nothing.
-    fn key_now(shared: bool) -> impl Fn(&Item, Want) -> Option<Still> {
+    fn key_now(shared: bool) -> impl Fn(&Item, Want) -> Option<Vec<Observed>> {
         move |_, want| {
             Some(if (want == Want::Review) == shared {
-                vec![(None, None)]
+                vec![Observed {
+                    identity: None,
+                    secret: None,
+                    fingerprint: Some(format!("key-digest-shared-{shared}")),
+                    shared,
+                    token_type: None,
+                }]
             } else {
                 vec![]
             })
@@ -298,14 +304,24 @@ mod tests {
         let mut state = Review::default();
         checked(&mut state, &signins(&[(HUB, None)]));
         let asked = RefCell::new(Vec::new());
-        let never_reviewed = |item: &Item, want: Want, still: Option<Still>| {
+        let never_reviewed = |item: &Item, want: Want, still: Option<Vec<Observed>>| {
             assert_eq!(want, Want::Stored, "a stored sign-in was read for review");
             asked.borrow_mut().push(item.path.clone());
             still
         };
         // Still there, or not known: it stays.
         state.merge(&report(&[]), |i, w| {
-            never_reviewed(i, w, Some(vec![(None, None)]))
+            never_reviewed(
+                i,
+                w,
+                Some(vec![Observed {
+                    identity: None,
+                    secret: None,
+                    fingerprint: None,
+                    shared: false,
+                    token_type: None,
+                }]),
+            )
         });
         state.merge(&report(&[]), |i, w| never_reviewed(i, w, None));
         assert!(!state.stored.items[0].resolved);

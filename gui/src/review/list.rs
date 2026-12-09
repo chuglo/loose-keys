@@ -259,19 +259,30 @@ impl Review {
     pub(super) fn confirm_overlapping_findings(
         &self,
         report: &Report,
-        recheck: impl Fn(&Item, Want) -> Option<Still>,
+        recheck: impl Fn(&Item, Want) -> Option<Vec<Observed>>,
     ) -> Report {
         let mut reads = std::collections::HashMap::new();
         let saved_places: std::collections::HashSet<_> = self
             .items
             .iter()
-            .map(|i| ("review", i.rule.as_str(), i.path.as_str(), i.identity()))
-            .chain(
-                self.stored
-                    .items
-                    .iter()
-                    .map(|i| ("inventory", i.rule.as_str(), i.path.as_str(), i.identity())),
-            )
+            .map(|i| {
+                (
+                    "review",
+                    i.rule.as_str(),
+                    i.path.as_str(),
+                    i.identity(),
+                    i.secret.as_deref(),
+                )
+            })
+            .chain(self.stored.items.iter().map(|i| {
+                (
+                    "inventory",
+                    i.rule.as_str(),
+                    i.path.as_str(),
+                    i.identity(),
+                    i.secret.as_deref(),
+                )
+            }))
             .collect();
         let findings = report
             .findings
@@ -285,20 +296,38 @@ impl Review {
                 let item = Item::new(f, &report.generated_at);
                 let place = (f.kind, f.rule, f.path.as_str());
                 let still = reads.entry(place).or_insert_with(|| recheck(&item, want));
-                if saved_places.contains(&(f.kind, f.rule, f.path.as_str(), f.identity())) {
+                if saved_places.contains(&(
+                    f.kind,
+                    f.rule,
+                    f.path.as_str(),
+                    f.identity(),
+                    item.secret.as_deref(),
+                )) {
                     // An earlier scan may have observed what a newer check has
                     // since resolved or replaced. Require positive evidence
                     // before updating an observation already on the list.
                     still.as_ref().is_some_and(|values| {
-                        values.iter().any(|(identity, value)| {
-                            identity.as_deref() == item.identity()
-                                && (item.secret.is_none() || item.secret == *value)
+                        values.iter().any(|o| {
+                            o.identity.as_deref() == item.identity()
+                                && (item.secret.is_none() || item.secret == o.secret)
+                                && (item.secret.is_some()
+                                    || item.fingerprint.is_none()
+                                    || o.fingerprint.is_none()
+                                    || item.fingerprint == o.fingerprint)
+                                && item.shared == o.shared
+                                && item.token_type.as_deref() == o.token_type
                         })
                     })
                 } else {
                     // A first observation stays on the list unless a complete
                     // recheck shows the value is gone.
-                    still.as_ref().is_none_or(|values| !absent(&item, values))
+                    still.as_ref().is_none_or(|values| {
+                        let pairs: Still = values
+                            .iter()
+                            .map(|o| (o.identity.clone(), o.secret.clone()))
+                            .collect();
+                        !absent(&item, &pairs)
+                    })
                 }
             })
             .cloned()

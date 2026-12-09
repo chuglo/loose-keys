@@ -89,7 +89,7 @@ impl Scan {
     /// `required` folder that is not there is a gap.
     fn visit(&mut self, dir: &Path, required: bool) -> Visit {
         let before = self.traversal.remaining;
-        let gaps_before = self.not_checked.len();
+        let gaps_before = self.gap_events;
         let after = self.traversal.take_checkpoint(dir);
         let mut interrupted = false;
         // Every slice that comes back to this folder lists it again before
@@ -198,7 +198,7 @@ impl Scan {
             folders: subfolders,
             interrupted,
             last_entry: reached.filter(|_| interrupted),
-            complete: self.not_checked.len() == gaps_before && after.is_none(),
+            complete: !interrupted && self.gap_events == gaps_before && after.is_none(),
         }
     }
 

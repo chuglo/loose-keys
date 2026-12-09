@@ -146,10 +146,13 @@ the comment "The C interface" in `gui/src/lib.rs`; the window's side is
   It does not replace `openLink` and presses no button that opens an
   issuer's page.
 - `set_monitoring` does not take an approved helper registration as proof
-  that its launchd job is loaded. On new consent it unregisters that
-  registration and registers again, with no store lock held across either
-  native call; only `app_login` is, as "Locks, threads and waits" says. The
-  bridge waits for
+  that its launchd job is loaded. On new consent it reads `SMAppService`
+  status under `app_login`, unregisters any approved registration and registers
+  again, with no store lock held across either native call; only `app_login`
+  is, as "Locks, threads and waits" says
+  (`set_monitoring_reads_helper_status_under_the_login_lock`). The bridge
+  preserves `requiresApproval` and `alreadyRegistered` error states (unverified)
+  instead of collapsing them to a generic error, and waits for
   [`unregisterWithCompletionHandler:`](https://developer.apple.com/documentation/servicemanagement/smappservice/unregister(completionhandler:)),
   because synchronous unregister does not wait for the old process to exit
   (unverified).
@@ -239,17 +242,23 @@ the comment "The C interface" in `gui/src/lib.rs`; the window's side is
   `check_generation` before reading. Every merged check advances it inside
   the store transaction. When a different generation is already saved,
   `confirm_overlapping_findings` reads the reported rule and file again
-  within the recheck budget. Updating a place already in the list requires
-  finding the same identity and, where available, digest on that read.
-  A first observation stays unless a complete recheck shows it has gone.
-  The same check that marks an item fixed still uses a fresh read when the
-  report omits it. The scan's exported report describes its original reads.
-  Covered by `a_manual_scan_does_not_undo_a_later_worker_resolution`,
-  `an_overlapping_scan_does_not_restore_a_pruned_finding` and
-  `a_late_observation_does_not_reopen_a_fixed_item`. A first observation
-  whose path cannot be read again can still be stale, as can details that
-  changed while its value stayed the same. A concurrently running older
-  build does not follow this ordering.
+  within the recheck budget. Updating an item already in the list (matched by
+  kind, rule, path, identity, and secret digest) requires finding that same
+  identity, secret digest (or file fingerprint when there is no digest and
+  both reads give one), `shared` state and, for sign-ins, `token_type` on that
+  read. An observation not yet in the list stays unless a complete recheck
+  shows it has gone. The same check that marks an item fixed still uses a
+  fresh read when the report omits it. The scan's exported report describes its
+  original reads. Covered by
+  `a_manual_scan_does_not_undo_a_later_worker_resolution`,
+  `an_overlapping_scan_does_not_restore_a_pruned_finding`,
+  `an_overlapping_scan_keeps_a_new_secret_at_a_saved_place_when_recheck_is_unknown`,
+  `an_overlapping_scan_does_not_reintroduce_stale_shared_permissions`,
+  `an_overlapping_scan_does_not_overwrite_a_newer_fingerprint_or_break_a_decision`
+  and `a_late_observation_does_not_reopen_a_fixed_item`. A new observation
+  whose path cannot be read again can still be stale, as can non-keyed details
+  on a new observation or fields not rechecked (`detail`). A concurrently
+  running older build does not follow this ordering.
 - While `storage_error` is set, the commands that change settings,
   decisions or folders refuse first, and a scan saves nothing. A later
   read that works clears an error from reading. An error from a change

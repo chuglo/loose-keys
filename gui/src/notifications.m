@@ -202,6 +202,17 @@ static unsigned char serviceSet(SMAppService *service, bool enabled) {
     BOOL ok;
     if (enabled) {
         ok = [service registerAndReturnError:&error];
+        if (!ok) {
+            // macOS returns NO with kSMErrorLaunchDeniedByUser when approval in
+            // System Settings is required, and kSMErrorAlreadyRegistered when
+            // already registered; preserve the resulting registered status.
+            unsigned char status = serviceStatus(service);
+            if (status == 3 || (status == 2 && error.code == kSMErrorAlreadyRegistered)) {
+                return status;
+            }
+            return 4;
+        }
+        return serviceStatus(service);
     } else {
         // The synchronous unregister returns before the old service is
         // reaped. Wait for Apple's completion before allowing a subsequent

@@ -18,7 +18,7 @@ pub use known::read_when_skipped;
 pub use paths::{
     change_at, home, is_root, named_folder, on_disk, saved_path, selected_root, skipped_folder,
 };
-pub use recheck::{recheck, recheck_identities, Rechecks, Want};
+pub use recheck::{recheck, recheck_identities, recheck_observed, Observed, Rechecks, Want};
 
 use recheck::scope_digest;
 use traversal::Traversal;
@@ -310,6 +310,8 @@ pub struct Scan {
     /// Each path and reason in `not_checked`, so a place reached twice, as
     /// from two roots, is listed once for a reason.
     gaps_listed: HashSet<(String, Gap)>,
+    /// Total gap attempts recorded, including deduplicated or capped ones.
+    gap_events: usize,
     /// A full gap list omitted a reason the helper would retain.
     unread_paths_omitted: bool,
 }
@@ -422,6 +424,7 @@ impl Scan {
             findings: Vec::new(),
             not_checked: Vec::new(),
             gaps_listed: HashSet::new(),
+            gap_events: 0,
             unread_paths_omitted: false,
         }
     }
@@ -564,6 +567,7 @@ impl Scan {
     /// As `gap`, not counted in `unread`: said of a place that no reader of
     /// a known location left unread.
     fn list_gap(&mut self, p: &Path, reason: Gap) {
+        self.gap_events += 1;
         let path = self.rel(p);
         if self.gaps_listed.contains(&(path.clone(), reason)) {
             return;

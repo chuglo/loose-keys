@@ -28,6 +28,17 @@ pub fn recheck(
     Some(found.into_iter().map(|(subject, _)| subject).collect())
 }
 
+/// One finding still observed on a fresh read, for overlap confirmation
+/// and resolution.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Observed {
+    pub identity: Option<String>,
+    pub secret: Option<String>,
+    pub fingerprint: Option<String>,
+    pub shared: bool,
+    pub token_type: Option<&'static str>,
+}
+
 /// As `recheck`, with which value each thing still found holds: the digest
 /// a scan given `digest` lists that value by, or None where the hit has no
 /// single value. Two credentials of one kind at one place are told apart by
@@ -40,14 +51,15 @@ pub(super) fn recheck_values(
     mount: Option<u32>,
     digest: &dyn Fn(&str, &[u8], bool) -> String,
 ) -> Option<Vec<(Option<String>, Option<String>)>> {
-    recheck_by(
+    let found = recheck_by(
         &Rechecks::new(home, &|| false),
         rule,
         path,
         mount,
         digest,
         None,
-    )
+    )?;
+    Some(found.into_iter().map(|o| (o.identity, o.secret)).collect())
 }
 
 /// Which kind of item a recheck is for: one worth reviewing, or a stored
@@ -73,6 +85,20 @@ pub fn recheck_identities(
     stop: &dyn Fn() -> bool,
 ) -> Option<Vec<(Option<String>, Option<String>)>> {
     Rechecks::new(home, stop).identities(rule, path, mount, digest, want)
+}
+
+/// As `recheck_identities`, returning full observation metadata for overlap
+/// confirmation as well.
+pub fn recheck_observed(
+    rule: &str,
+    path: &Path,
+    home: &Path,
+    mount: Option<u32>,
+    digest: &dyn Fn(&str, &[u8], bool) -> String,
+    want: Want,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Observed>> {
+    Rechecks::new(home, stop).observed(rule, path, mount, digest, want)
 }
 
 pub(super) fn scope_digest(
@@ -111,6 +137,18 @@ impl<'a> Rechecks<'a> {
         digest: &dyn Fn(&str, &[u8], bool) -> String,
         want: Want,
     ) -> Option<Vec<(Option<String>, Option<String>)>> {
+        let found = self.observed(rule, path, mount, digest, want)?;
+        Some(found.into_iter().map(|o| (o.identity, o.secret)).collect())
+    }
+
+    pub fn observed(
+        &self,
+        rule: &str,
+        path: &Path,
+        mount: Option<u32>,
+        digest: &dyn Fn(&str, &[u8], bool) -> String,
+        want: Want,
+    ) -> Option<Vec<Observed>> {
         recheck_by(self, rule, path, mount, digest, Some(want))
     }
 }
@@ -124,7 +162,7 @@ fn recheck_by(
     mount: Option<u32>,
     digest: &dyn Fn(&str, &[u8], bool) -> String,
     identities: Option<Want>,
-) -> Option<Vec<(Option<String>, Option<String>)>> {
+) -> Option<Vec<Observed>> {
     let home = rechecks.home;
     let stop = rechecks.stop;
     if stop() {
@@ -153,9 +191,8 @@ fn recheck_by(
     };
     // One id can have a rule for each format its files come in. The rules
     // whose targets are this file, by its name or through a link, are the
-    // ones the scan reads it with, and only they are asked. Where none is,
-    // as for a file discovery found, every form is tried, and one that
-    // cannot read the file means nothing is known.
+    // ones the scan reads it with, and only they are asked. Otherwise any
+    // discovery form is asked, and only if none matches does every form try.
     let same = || RULES.iter().filter(|r| r.id == rule);
     let reads = |r: &&Rule| {
         let mut targets = r.targets.iter();
@@ -163,8 +200,20 @@ fn recheck_by(
     };
     // Asked once of each rule: a known folder may be listed to answer it.
     let mut forms: Vec<&Rule> = same().filter(reads).collect();
+    let matched_by_target = !forms.is_empty();
+    if forms.is_empty() {
+        forms = same()
+            .filter(|r| r.targets.contains(&Target::Discovery))
+            .collect();
+    }
     if forms.is_empty() {
         forms = same().collect();
+    } else {
+        // A scan runs at most one whole-file form per rule ID and path.
+        let mut seen_whole = false;
+        forms.retain(|r| {
+            !matches!(r.matcher, Matcher::Whole { .. }) || !std::mem::replace(&mut seen_whole, true)
+        });
     }
     // A rule this build does not have reads nothing, so nothing is known.
     if forms.is_empty() {
@@ -203,7 +252,13 @@ fn recheck_by(
                         if names(t, path) || linked(t, path, home)
                           || matches!(*t, Target::Extension(id, _) if path.starts_with(home) && unopened().extension(path, id) == Some(path)) =>
                     {
-                        Some((crate::rules::label(what), None))
+                        Some(Observed {
+                            identity: crate::rules::label(what),
+                            secret: None,
+                            fingerprint: identities.map(|_| digest(rule.id, &[], false)),
+                            shared: false,
+                            token_type: None,
+                        })
                     }
                     _ => None,
                 });
@@ -245,7 +300,18 @@ fn recheck_by(
                         let wanted = |hit: &Hit| kept(rule, hit, shared);
                         for hit in test(&piece, 1, &mut state).ok()?.into_iter().filter(wanted) {
                             if seen.insert(value_key(&hit, &piece)) {
-                                still.push(valued(rule, hit, &piece));
+                                let token_type = hit.token_type;
+                                let (identity, secret) = valued(rule, hit, &piece);
+                                let fingerprint = secret
+                                    .clone()
+                                    .or_else(|| identities.map(|_| digest(rule.id, &[], shared)));
+                                still.push(Observed {
+                                    identity,
+                                    secret,
+                                    fingerprint,
+                                    shared,
+                                    token_type,
+                                });
                             }
                         }
                     }
@@ -258,6 +324,22 @@ fn recheck_by(
             }
             _ => {}
         }
+        if let Matcher::Whole { candidate, .. } = rule.matcher {
+            // A discovery-only match reads and parses the whole file only when
+            // its head matches `candidate` (except service tokens, which can
+            // sit past 4 KiB once already listed at a file).
+            if !matched_by_target
+                && rule.targets.contains(&Target::Discovery)
+                && !crate::rules::finds_tokens_anywhere(rule.id)
+            {
+                let Some(head) = read_head(path, HEADER).ok()? else {
+                    return crate::fsutil::checked_or_absent(path, mount, home).then_some(still);
+                };
+                if !candidate(&head.bytes) {
+                    continue;
+                }
+            }
+        }
         let read = match rule.matcher {
             Matcher::Head(_) => read_head(path, HEADER),
             _ => read_config(path, CONFIG_MAX).and_then(|read| match read {
@@ -269,16 +351,54 @@ fn recheck_by(
             // Links and special files are not evidence of removal.
             return crate::fsutil::checked_or_absent(path, mount, home).then_some(still);
         };
+        if matches!(rule.matcher, Matcher::Head(_)) {
+            let Matcher::Head(m) = rule.matcher else {
+                unreachable!()
+            };
+            if m(&h.bytes) {
+                let full = (identities.is_some() && h.bytes.len() as u64 == HEADER)
+                    .then(|| read_config(path, CONFIG_MAX).ok().flatten())
+                    .flatten();
+                let (mat_bytes, mat_shared) = full
+                    .as_ref()
+                    .map_or((&h.bytes[..], h.shared), |f| (&f.bytes[..], f.shared));
+                if kept(rule, &Hit::file(), mat_shared) {
+                    let fingerprint = identities.map(|_| digest(rule.id, mat_bytes, mat_shared));
+                    still.push(Observed {
+                        identity: None,
+                        secret: None,
+                        fingerprint,
+                        shared: mat_shared,
+                        token_type: None,
+                    });
+                }
+            }
+            continue;
+        }
         let mut hits = match rule.matcher {
-            Matcher::Head(m) => m(&h.bytes).then(Hit::file).into_iter().collect(),
             Matcher::Whole { test, .. } => test(&h.bytes).ok()?,
             _ => Vec::new(),
         };
         if identities.is_some() {
             super::aws::pair_ids(home, path, rule, &h.bytes, &mut hits);
         }
-        let hits = hits.into_iter().filter(|hit| kept(rule, hit, h.shared));
-        still.extend(hits.map(|hit| valued(rule, hit, &h.bytes)));
+        let hits: Vec<_> = hits
+            .into_iter()
+            .filter(|hit| kept(rule, hit, h.shared))
+            .collect();
+        let file_fp =
+            (identities.is_some() && !hits.is_empty()).then(|| digest(rule.id, &h.bytes, h.shared));
+        still.extend(hits.into_iter().map(|hit| {
+            let token_type = hit.token_type;
+            let (identity, secret) = valued(rule, hit, &h.bytes);
+            Observed {
+                identity,
+                secret,
+                fingerprint: file_fp.clone(),
+                shared: h.shared,
+                token_type,
+            }
+        }));
     }
     (!stop()).then_some(still)
 }
