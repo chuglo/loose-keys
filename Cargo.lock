@@ -392,7 +392,7 @@ dependencies = [
 
 [[package]]
 name = "loose-keys"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "jsonschema",
  "libc",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "loose-keys-gui"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "libc",
  "loose-keys",
