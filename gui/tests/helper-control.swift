@@ -145,42 +145,54 @@ func consentSwitch() -> AXUIElement? { control("Scan Automatically", kAXCheckBox
 /// that name and role, enabled or not. `control` is also nil when AX timed
 /// out, a walk stopped at a limit or no Settings window could be read.
 func absent(_ name: String, _ role: String) -> Bool {
-    var complete = true
-    func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
-        case .success: return value
-        case .noValue, .attributeUnsupported: return nil
-        default: complete = false; return nil
-        }
+    var value: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) {
+    case .success: break
+    case .noValue, .attributeUnsupported: return false
+    default: return false
     }
-    func walk(_ root: AXUIElement) -> [AXUIElement] {
-        var result: [AXUIElement] = []
-        func visit(_ element: AXUIElement, _ depth: Int) {
-            guard complete else { return }
-            guard depth < 24, result.count < 3000,
-                  ProcessInfo.processInfo.systemUptime < deadline else { complete = false; return }
-            result.append(element)
-            for child in read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
-                visit(child, depth + 1)
+    guard let windows = value as? [AXUIElement] else { return false }
+    var settings: [Bool] = []
+    for window in windows {
+        var complete = true
+        func read(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+            var out: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, key as CFString, &out) {
+            case .success: return out
+            case .noValue, .attributeUnsupported: return nil
+            default: complete = false; return nil
             }
         }
-        visit(root, 0)
-        return result
+        func walk(_ root: AXUIElement) -> [AXUIElement] {
+            var result: [AXUIElement] = []
+            func visit(_ element: AXUIElement, _ depth: Int) {
+                guard complete else { return }
+                guard depth < 24, result.count < 3000,
+                      ProcessInfo.processInfo.systemUptime < deadline else { complete = false; return }
+                result.append(element)
+                for child in read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+                    visit(child, depth + 1)
+                }
+            }
+            visit(root, 0)
+            return result
+        }
+        func isNamed(_ element: AXUIElement, _ wanted: String) -> Bool {
+            if read(element, kAXTitleAttribute) as? String == wanted
+                || read(element, kAXDescriptionAttribute) as? String == wanted { return true }
+            guard let title = read(element, kAXTitleUIElementAttribute) else { return false }
+            return read(title as! AXUIElement, kAXValueAttribute) as? String == wanted
+        }
+        func has(_ elements: [AXUIElement], _ wanted: String, _ wantedRole: String) -> Bool {
+            elements.contains { read($0, kAXRoleAttribute) as? String == wantedRole && isNamed($0, wanted) }
+        }
+        let elements = walk(window)
+        if has(elements, "Add Folder or Drive…", kAXButtonRole) {
+            let present = has(elements, name, role)
+            settings.append(complete && !present)
+        }
     }
-    func isNamed(_ element: AXUIElement, _ wanted: String) -> Bool {
-        if read(element, kAXTitleAttribute) as? String == wanted
-            || read(element, kAXDescriptionAttribute) as? String == wanted { return true }
-        guard let title = read(element, kAXTitleUIElementAttribute) else { return false }
-        return read(title as! AXUIElement, kAXValueAttribute) as? String == wanted
-    }
-    func has(_ elements: [AXUIElement], _ wanted: String, _ wantedRole: String) -> Bool {
-        elements.contains { isNamed($0, wanted) && read($0, kAXRoleAttribute) as? String == wantedRole }
-    }
-    let settings = (read(app, kAXWindowsAttribute) as? [AXUIElement] ?? []).map(walk)
-        .filter { has($0, "Add Folder or Drive…", kAXButtonRole) }
-    let missing = settings.count == 1 && !has(settings[0], name, role)
-    return complete && missing
+    return settings.count == 1 && settings[0]
 }
 running.activate(options: [.activateIgnoringOtherApps])
 wait("Settings menu unavailable") {
