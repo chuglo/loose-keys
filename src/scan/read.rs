@@ -111,7 +111,7 @@ fn long_line_cut(carry: &[u8]) -> usize {
     let near = carry.len().saturating_sub(4096);
     carry[near..]
         .iter()
-        .rposition(|b| b" \t\"'{}]()<>&%|?#@".contains(b))
+        .rposition(|b| b" \t\"'{}]()<>&|?#@".contains(b))
         .map_or(carry.len().saturating_sub(512), |at| near + at + 1)
 }
 
@@ -400,5 +400,26 @@ impl Scan {
             Some((dir, name)) => read_config_in(dir, name, CONFIG_MAX),
             None => read_config(p, CONFIG_MAX),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::long_line_cut;
+
+    #[test]
+    fn long_line_cut_does_not_split_on_percent() {
+        let mut buf = vec![b'x'; 5000];
+        let scope = format!(
+            "https://b.s3.amazonaws.com/k?X-Amz-Credential={}{}A%2F20261206%2Fus-east-1%2Fs3%2Faws4_request",
+            concat!("AKI", "A"),
+            "A".repeat(15),
+        );
+        buf.extend_from_slice(scope.as_bytes());
+        let tail = std::str::from_utf8(&buf[long_line_cut(&buf)..]).unwrap();
+        assert!(
+            tail.starts_with("X-Amz-Credential="),
+            "expected cut before credential, got {tail:?}"
+        );
     }
 }

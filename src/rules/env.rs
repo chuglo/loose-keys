@@ -229,11 +229,15 @@ fn assignments(bytes: &[u8], shell: bool) -> Hits {
     let lines = text.trim_start_matches('\u{feff}').lines();
     capped_hits(
         lines.enumerate().flat_map(|(i, raw)| {
-            let table = raw.trim().split_once('=').and_then(|(name, value)| {
-                is_name(unquoted(name))
-                    .then(|| value.trim().strip_prefix('{'))
-                    .flatten()
-            });
+            let table = (!shell)
+                .then(|| {
+                    raw.trim().split_once('=').and_then(|(name, value)| {
+                        is_name(unquoted(name))
+                            .then(|| value.trim().strip_prefix('{'))
+                            .flatten()
+                    })
+                })
+                .flatten();
             let first = table
                 .is_none()
                 .then(|| {
@@ -279,8 +283,11 @@ fn assignments(bytes: &[u8], shell: bool) -> Hits {
 fn secret_assignment(raw: &str, shell: bool) -> Option<(&str, &str)> {
     let (name, value) = assignment(raw, shell)?;
     // Codex writes a server's variables on one line: env = { "NAME" = "value" }
-    if let Some(table) = value.trim().strip_prefix('{') {
-        return inline_table_pairs(table).find_map(|(name, value)| secret(unquoted(name), value));
+    if !shell || value.starts_with(char::is_whitespace) {
+        if let Some(table) = value.trim().strip_prefix('{') {
+            return inline_table_pairs(table)
+                .find_map(|(name, value)| secret(unquoted(name), value));
+        }
     }
     secret(name, value)
 }
@@ -593,15 +600,20 @@ fn shell_literal(raw: &str) -> Option<&str> {
 /// some other format and is left whole.
 fn shell_word(value: &str) -> &str {
     let end = match value.chars().next() {
-        Some(quote @ ('\'' | '"')) => value[1..].find(quote).map(|at| at + 2),
-        Some(c) if !c.is_whitespace() => value.find(char::is_whitespace),
+        Some('\'') => value[1..].find('\'').map(|at| at + 2),
+        Some('"') => quoted_end(value, '"').map(|at| at + 1),
+        Some(c) if !c.is_whitespace() => {
+            value.find(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|'))
+        }
         _ => None,
     };
     match end {
-        // Before a command, a ";" ends the assignment and is not part of it.
-        Some(end) if value[end..].starts_with(|c: char| c.is_whitespace() || c == ';') => {
-            let word = &value[..end];
-            word.strip_suffix(';').unwrap_or(word)
+        // Before another command or word, blanks and ";", "&", "|" end the assignment.
+        Some(end)
+            if value[end..]
+                .starts_with(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|')) =>
+        {
+            &value[..end]
         }
         _ => value,
     }
@@ -1074,9 +1086,14 @@ mod tests {
         let quoted = "export API_TOKEN=\"synthetic-only-value\"; make deploy";
         let value = secret_assignment(quoted, true).map(|found| found.1);
         assert_eq!(value, Some("synthetic-only-value"));
-        // In a settings file a ";" at the end belongs to the value.
-        let value = secret_assignment("API_TOKEN=synthetic-only-value;", true);
+        // In a settings file a ";" at the end belongs to the value; in shell it ends the statement.
+        let value = secret_assignment("API_TOKEN=synthetic-only-value;", false);
         assert_eq!(value.map(|found| found.1), Some("synthetic-only-value;"));
+        let shell_value = secret_assignment("API_TOKEN=synthetic-only-value;", true);
+        assert_eq!(
+            shell_value.map(|found| found.1),
+            Some("synthetic-only-value")
+        );
         // A settings file is not a shell: there a value runs to the end of
         // its line, so words after the first are not a command.
         for line in [
@@ -1297,5 +1314,51 @@ mod tests {
             assert!(env_hits(file.as_bytes()).unwrap().is_empty(), "{file}");
             assert!(shell_hits(file.as_bytes()).unwrap().is_empty(), "{file}");
         }
+    }
+
+    #[test]
+    fn shell_brace_value_does_not_swallow_following_assignments() {
+        for line in [
+            "PAYLOAD={foo} DB_PASSWORD=synthetic-only-value ./run\n",
+            "JSON={} PGPASSWORD=synthetic-only-value psql\n",
+        ] {
+            let hits = shell_hits(line.as_bytes()).unwrap();
+            assert_eq!(hits.len(), 1, "{line}");
+        }
+        let toml = "env = { \"API_KEY\" = \"synthetic-only-value\" }\n";
+        assert_eq!(env_hits(toml.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shell_word_stops_at_unquoted_separators() {
+        let chained = "DB_PASSWORD=synthetic-only-value;API_TOKEN=synthetic-second-value\n";
+        let hits = shell_hits(chained.as_bytes()).unwrap();
+        let values: Vec<_> = hits
+            .iter()
+            .filter_map(|h| h.span.clone().and_then(|s| chained.get(s)))
+            .collect();
+        assert_eq!(
+            values,
+            vec!["synthetic-only-value", "synthetic-second-value"]
+        );
+
+        for line in [
+            "DB_PASSWORD=synthetic-only-value&&./run\n",
+            "DB_PASSWORD=synthetic-only-value|cat\n",
+        ] {
+            let hits = shell_hits(line.as_bytes()).unwrap();
+            assert_eq!(hits.len(), 1, "{line}");
+            assert_eq!(
+                hits[0].span.clone().and_then(|s| line.get(s)),
+                Some("synthetic-only-value"),
+                "{line}"
+            );
+        }
+
+        let token_line = format!(
+            "GITHUB_TOKEN={}0123456789abcdefghijABCDEFGHIJ012345;./deploy\n",
+            concat!("gh", "p_"),
+        );
+        assert!(shell_hits(token_line.as_bytes()).unwrap().is_empty());
     }
 }

@@ -169,7 +169,10 @@ fn kube_json_secrets(config: &serde_json::Value) -> impl Iterator<Item = (&str, 
             .chain(provider)
             .filter_map(|(key, value)| {
                 let value = value.as_str()?;
-                kube_literal(key, value).then_some((key, value))
+                (verbatim_literal(value)
+                    && !matches!(value, "null" | "Null" | "NULL" | "~" | "true" | "false")
+                    && kube_literal(key, value))
+                .then_some((key, value))
             })
     })
 }
@@ -493,3 +496,56 @@ pub const TERRAFORM_STATE: Rule = Rule {
     ],
     ..KUBE_CREDENTIALS
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_kubeconfig_rejects_references_and_placeholders() {
+        let placeholder = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "users": [
+                {
+                    "name": "ref-pw",
+                    "user": { "password": "${KUBE_PASSWORD}" }
+                },
+                {
+                    "name": "ref-op",
+                    "user": { "token": "op://vault/item/tok" }
+                },
+                {
+                    "name": "sops",
+                    "user": { "client-key-data": "ENC[AES256_GCM,data:abc]" }
+                },
+                {
+                    "name": "placeholder-angle",
+                    "user": {
+                        "auth-provider": {
+                            "config": {
+                                "client-secret": "<secret>",
+                                "refresh-token": "*****"
+                            }
+                        }
+                    }
+                }
+            ]
+        });
+        assert!(kube_hits(placeholder.to_string().as_bytes())
+            .unwrap()
+            .is_empty());
+
+        let literal = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Config",
+            "users": [
+                {
+                    "name": "real",
+                    "user": { "password": "synthetic-only-value" }
+                }
+            ]
+        });
+        assert_eq!(kube_hits(literal.to_string().as_bytes()).unwrap().len(), 1);
+    }
+}

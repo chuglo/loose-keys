@@ -176,25 +176,35 @@ pub const VPN_PROFILE_KEY: Rule = Rule {
 
 fn ovpn_hits(bytes: &[u8]) -> Hits {
     let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<_> = text.lines().collect();
     let mut inside = false;
-    capped_hits(
-        text.lines().enumerate().filter_map(|(i, raw)| {
-            let line = raw.trim();
-            match line {
-                "<key>" => inside = true,
-                "</key>" => inside = false,
-                _ => {}
-            }
-            (inside
-                && line.starts_with("-----BEGIN ")
-                && line.ends_with("PRIVATE KEY-----")
-                && !line.contains("ENCRYPTED"))
-            .then(|| Hit::line(i + 1))
-        }),
-        // A profile holds one key. This many are listed, so a planted
-        // profile cannot fill the findings one scan keeps.
-        100,
-    )
+    let mut found = Vec::new();
+    for (i, raw) in lines.iter().enumerate() {
+        let line = raw.trim();
+        match line {
+            "<key>" => inside = true,
+            "</key>" => inside = false,
+            _ => {}
+        }
+        if !(inside
+            && line.starts_with("-----BEGIN ")
+            && line.ends_with("PRIVATE KEY-----")
+            && !line.contains("ENCRYPTED"))
+        {
+            continue;
+        }
+        let encrypted_header = lines[i + 1..]
+            .iter()
+            .map(|l| l.trim())
+            .take_while(|l| !l.is_empty() && !l.starts_with("-----") && *l != "</key>")
+            .any(|l| l.contains("Proc-Type: 4,ENCRYPTED") || l.starts_with("DEK-Info:"));
+        if !encrypted_header {
+            found.push(Hit::line(i + 1));
+        }
+    }
+    // A profile holds one key. This many are listed, so a planted
+    // profile cannot fill the findings one scan keeps.
+    capped_hits(found, 100)
 }
 
 /// A WireGuard config, as VPN services hand them out: a .conf file with an
@@ -507,4 +517,32 @@ fn rclone_secrets(text: &str, logins: bool) -> Vec<(usize, &str, &str)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ovpn_ignores_traditional_encrypted_pem_key() {
+        let encrypted = concat!(
+            "client\n<key>\n-----BEGIN RSA ",
+            "PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "DEK-Info: AES-128-CBC,0123456789ABCDEF\n\n",
+            "c3ludGhldGlj\n",
+            "-----END RSA ",
+            "PRIVATE KEY-----\n</key>\n",
+        );
+        assert!(ovpn_hits(encrypted.as_bytes()).unwrap().is_empty());
+
+        let unencrypted = concat!(
+            "client\n<key>\n-----BEGIN RSA ",
+            "PRIVATE KEY-----\n",
+            "c3ludGhldGlj\n",
+            "-----END RSA ",
+            "PRIVATE KEY-----\n</key>\n",
+        );
+        assert_eq!(ovpn_hits(unencrypted.as_bytes()).unwrap().len(), 1);
+    }
 }

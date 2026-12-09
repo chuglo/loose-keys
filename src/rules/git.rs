@@ -58,7 +58,7 @@ fn git_credential_lines(text: &str) -> Vec<Hit> {
             } else {
                 password
             };
-            (!host.is_empty() && !user.is_empty() && verbatim_literal(secret))
+            (!host.is_empty() && verbatim_literal(secret))
                 .then(|| Hit::line(i + 1).about(host).at(text, secret))
         })
         .collect()
@@ -76,5 +76,24 @@ mod tests {
         assert_eq!(hits.len(), 1);
         let span = hits[0].span.clone().expect("a span");
         assert!(text.get(span) == Some("synthetic-only-value"));
+    }
+
+    #[test]
+    fn empty_username_git_credential_is_found() {
+        let text = "https://:synthetic-only-value@dev.azure.invalid\n";
+        let hits = git_hits(text.as_bytes()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject.as_deref(), Some("dev.azure.invalid"));
+        assert_eq!(
+            hits[0].span.clone().and_then(|s| text.get(s)),
+            Some("synthetic-only-value")
+        );
+
+        for line in [
+            "https://:@dev.azure.invalid\n",
+            "https://:x-oauth-basic@dev.azure.invalid\n",
+        ] {
+            assert!(git_hits(line.as_bytes()).unwrap().is_empty(), "{line}");
+        }
     }
 }

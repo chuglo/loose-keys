@@ -142,7 +142,182 @@ pub const CARGO_TOKEN: Rule = Rule {
 };
 
 fn cargo_hits(bytes: &[u8]) -> Hits {
-    utf8_lines(bytes, |text| ini_hits(text, &["token", "secret-key"]))
+    utf8_lines(bytes, cargo_toml_hits)
+}
+
+fn cargo_toml_hits(text: &str) -> Vec<Hit> {
+    let mut section = String::new();
+    let mut out = Vec::new();
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some((head, _)) = rest.split_once(']') {
+                section = cargo_key_parts(head).collect::<Vec<_>>().join(".");
+            }
+            continue;
+        }
+        let Some((key, value)) = cargo_split_pair(line) else {
+            continue;
+        };
+        let prefix: Vec<&str> = (!section.is_empty())
+            .then_some(section.as_str())
+            .into_iter()
+            .collect();
+        cargo_emit_entry(text, i + 1, key, value, prefix, 0, &mut out);
+    }
+    out
+}
+
+fn cargo_emit_entry<'a>(
+    text: &'a str,
+    line_no: usize,
+    key: &'a str,
+    value: &'a str,
+    mut prefix: Vec<&'a str>,
+    depth: usize,
+    out: &mut Vec<Hit>,
+) {
+    let parts: Vec<_> = cargo_key_parts(key).collect();
+    if parts.is_empty() {
+        return;
+    }
+    let trimmed = value.trim_start();
+    if trimmed.starts_with('{') {
+        prefix.extend(parts);
+        cargo_inline_table(text, line_no, trimmed, &prefix, depth, out);
+    } else if let Some((&leaf, parents)) = parts.split_last() {
+        if matches!(leaf, "token" | "secret-key") {
+            if let Some(secret) = scalar_literal_by(value, raw_literal) {
+                prefix.extend_from_slice(parents);
+                let label = prefix.join(".");
+                out.push(Hit::line(line_no).about(&label).at(text, secret));
+            }
+        }
+    }
+}
+
+fn cargo_inline_table(
+    text: &str,
+    line_no: usize,
+    raw: &str,
+    prefix: &[&str],
+    depth: usize,
+    out: &mut Vec<Hit>,
+) {
+    if depth >= 4 {
+        return;
+    }
+    let Some(body) = cargo_braced_body(raw) else {
+        return;
+    };
+    for entry in cargo_split_commas(body) {
+        let Some((key, value)) = cargo_split_pair(entry.trim()) else {
+            continue;
+        };
+        cargo_emit_entry(text, line_no, key, value, prefix.to_vec(), depth + 1, out);
+    }
+}
+
+fn cargo_braced_body(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('{')?;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 1usize;
+    for (i, c) in rest.char_indices() {
+        if quote == Some('"') && escaped {
+            escaped = false;
+        } else if quote == Some('"') && c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() {
+            match c {
+                '#' => break,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&rest[..i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn cargo_split_commas(body: &str) -> Vec<&str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (i, c) in body.char_indices() {
+        if quote == Some('"') && escaped {
+            escaped = false;
+        } else if quote == Some('"') && c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    parts.push(&body[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if start <= body.len() {
+        parts.push(&body[start..]);
+    }
+    parts
+}
+
+fn cargo_split_pair(s: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if quote == Some('"') && escaped {
+            escaped = false;
+        } else if quote == Some('"') && c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() && c == '#' {
+            return None;
+        } else if quote.is_none() && c == '=' {
+            return Some((s[..i].trim(), s[i + 1..].trim()));
+        }
+    }
+    None
+}
+
+fn cargo_key_parts(key: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    key.split(move |c| {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && matches!(c, '"' | '\'') {
+            quote = Some(c);
+        }
+        quote.is_none() && c == '.'
+    })
+    .map(|part| part.trim().trim_matches(['"', '\'']))
+    .filter(|part| !part.is_empty())
 }
 
 pub const GEM_KEY: Rule = Rule {
@@ -398,12 +573,32 @@ fn warehouse_passwords(text: &str) -> Hits {
         ],
     );
     // A key written into the file itself, as dbt allows for a service
-    // account. Its value has blanks in it, which no other field's may.
-    let keys = text.lines().enumerate().filter_map(|(i, raw)| {
+    // account, either inline or as an indented YAML block scalar.
+    let lines: Vec<_> = text.lines().collect();
+    let keys = lines.iter().enumerate().filter_map(|(i, raw)| {
         let (name, value) = raw.trim().split_once([':', '='])?;
-        let value = value.trim().trim_start_matches(['"', '\'']);
-        (name.trim().trim_matches('"') == "private_key" && value.starts_with("-----BEGIN "))
-            .then(|| Hit::line(i + 1))
+        let key = name.trim().trim_matches('"');
+        if key != "private_key" {
+            return None;
+        }
+        let trimmed = value.trim();
+        let inline = trimmed
+            .trim_start_matches(['"', '\''])
+            .starts_with("-----BEGIN ");
+        let block = block_scalar_indicator(trimmed) && {
+            let indent = raw
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            lines[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| {
+                    l.bytes().take_while(|b| *b == b' ' || *b == b'\t').count() > indent
+                        && l.trim().starts_with("-----BEGIN ")
+                })
+        };
+        (inline || block).then(|| Hit::line(i + 1))
     });
     capped_hits(hits.into_iter().chain(keys), 100)
 }
@@ -889,6 +1084,77 @@ mod tests {
                 took < std::time::Duration::from_secs(10),
                 "reading {} bytes took {took:?}",
                 file.len()
+            );
+        }
+    }
+
+    #[test]
+    fn cargo_dotted_keys_and_inline_tables_are_found() {
+        for (toml, expected_subject) in [
+            ("registry.token = \"synthetic-only\"\n", "registry"),
+            (
+                "registries.corp.token = \"synthetic-only\"\n",
+                "registries.corp",
+            ),
+            ("registry = { token = \"synthetic-only\" }\n", "registry"),
+            (
+                "registries = { corp = { token = \"synthetic-only\" } }\n",
+                "registries.corp",
+            ),
+        ] {
+            let hits = cargo_hits(toml.as_bytes()).unwrap();
+            assert_eq!(hits.len(), 1, "{toml}");
+            assert_eq!(hits[0].subject.as_deref(), Some(expected_subject), "{toml}");
+        }
+        let ref_toml = "registry = { token = \"${CARGO_TOKEN}\" }\n";
+        assert!(cargo_hits(ref_toml.as_bytes()).unwrap().is_empty());
+        let commented = "foo # registry.token = \"synthetic-only\"\n";
+        assert!(cargo_hits(commented.as_bytes()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn warehouse_block_scalar_private_key_is_found_and_fingerprinted() {
+        let profile = |body: &str| {
+            format!(
+                "prod:\n  outputs:\n    sf:\n      type: snowflake\n      private_key: |\n        {}\n        {body}\n        {}\n",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                concat!("-----END ", "PRIVATE KEY-----"),
+            )
+        };
+        let first = profile("c3ludGhldGljLWZpcnN0");
+        let second = profile("c3ludGhldGljLXNlY29uZA");
+        assert_eq!(warehouse_hits(first.as_bytes()).unwrap().len(), 1);
+        assert_ne!(
+            crate::rules::material("dev.warehouse.inline-password", first.as_bytes()),
+            crate::rules::material("dev.warehouse.inline-password", second.as_bytes()),
+        );
+    }
+
+    #[test]
+    fn warehouse_quoted_bom_and_commented_block_scalar_private_keys() {
+        let begin = concat!("-----BEGIN ", "PRIVATE KEY-----");
+        let end = concat!("-----END ", "PRIVATE KEY-----");
+        for (prefix, key_line) in [
+            ("", "\"private_key\": |"),
+            ("\u{feff}", "private_key: |"),
+            ("", "private_key: | # service account"),
+        ] {
+            let doc = |body: &str| {
+                format!(
+                    "{prefix}prod:\n  outputs:\n    sf:\n      type: snowflake\n      {key_line}\n        {begin}\n        {body}\n        {end}\n"
+                )
+            };
+            let first = doc("c3ludGhldGljLWZpcnN0");
+            let second = doc("c3ludGhldGljLXNlY29uZA");
+            assert_eq!(
+                warehouse_hits(first.as_bytes()).unwrap().len(),
+                1,
+                "{key_line}"
+            );
+            assert_ne!(
+                crate::rules::material("dev.warehouse.inline-password", first.as_bytes()),
+                crate::rules::material("dev.warehouse.inline-password", second.as_bytes()),
+                "{key_line}"
             );
         }
     }

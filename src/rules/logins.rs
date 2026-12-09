@@ -560,7 +560,6 @@ fn url_password_hits(bytes: &[u8]) -> Hits {
 /// "git@host", is none.
 fn url_secret(userinfo: &str) -> Option<&str> {
     match userinfo.split_once(':') {
-        Some(("", _)) => None,
         Some((user, password)) if password.eq_ignore_ascii_case("x-oauth-basic") => Some(user),
         Some((_, password)) => Some(password),
         None => token_shaped(userinfo).then_some(userinfo),
@@ -652,6 +651,29 @@ mod tests {
             "ssh://git@git.example.invalid/repo",
             "https://fixture-organization@dev.example.invalid/org/_git/repo",
             "https://fixture.person.name@git.example.invalid/repo",
+        ] {
+            let text = format!("[remote \"origin\"]\n\turl = {url}\n");
+            assert!(
+                url_password_hits(text.as_bytes()).unwrap().is_empty(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_username_url_secret_is_found() {
+        let text = "[remote \"origin\"]\n\turl = https://:synthetic-only-value@dev.azure.invalid/org/proj\n";
+        let hits = url_password_hits(text.as_bytes()).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].subject.as_deref(), Some("dev.azure.invalid"));
+        assert_eq!(
+            hits[0].span.clone().and_then(|s| text.get(s)),
+            Some("synthetic-only-value")
+        );
+
+        for url in [
+            "https://:@dev.azure.invalid/org",
+            "https://:x-oauth-basic@dev.azure.invalid/org",
         ] {
             let text = format!("[remote \"origin\"]\n\turl = {url}\n");
             assert!(

@@ -580,9 +580,9 @@ pub fn material(rule: &str, bytes: &[u8]) -> Vec<u8> {
                         .map(|l| l.trim().to_string())
                         .collect(),
                 );
-            } else if let Some(close) = match rule {
-                "dev.maven.settings-password" => Some("</password"),
-                "app.filezilla.saved-password" => Some("</Pass"),
+            } else if let Some((open, close)) = match rule {
+                "dev.maven.settings-password" => Some(("<password", "</password")),
+                "app.filezilla.saved-password" => Some(("<Pass", "</Pass")),
                 _ => None,
             } {
                 // The value may stand on lines of its own after the tag that
@@ -590,13 +590,44 @@ pub fn material(rule: &str, bytes: &[u8]) -> Vec<u8> {
                 let next = found.get(nth + 1).map_or(usize::MAX, |next| *next);
                 let lines = lines.iter().skip(line.saturating_sub(1));
                 let mut value = Vec::new();
-                for l in lines.take(next.saturating_sub(line).max(1)) {
+                for (offset, l) in lines.take(next.saturating_sub(line).max(1)).enumerate() {
                     value.push(l.trim().to_string());
-                    if l.contains(close) {
+                    let closed = if offset == 0 {
+                        xml_line_closed(l, open, close)
+                    } else {
+                        l.contains(close)
+                    };
+                    if closed {
                         break;
                     }
                 }
                 fields.push(value);
+            } else if rule == "dev.warehouse.inline-password" {
+                let next = found.get(nth + 1).map_or(usize::MAX, |next| *next);
+                if raw.trim().split_once(':').is_some_and(|(k, v)| {
+                    k.trim().trim_start_matches('\u{feff}').trim_matches('"') == "private_key"
+                        && block_scalar_indicator(v)
+                }) {
+                    let indent = raw
+                        .bytes()
+                        .take_while(|b| *b == b' ' || *b == b'\t')
+                        .count();
+                    let mut block = vec![raw.trim().to_string()];
+                    for l in lines.iter().skip(line).take(next.saturating_sub(line + 1)) {
+                        let trimmed = l.trim();
+                        if !trimmed.is_empty()
+                            && l.bytes().take_while(|b| *b == b' ' || *b == b'\t').count() <= indent
+                        {
+                            break;
+                        }
+                        if !trimmed.is_empty() {
+                            block.push(trimmed.to_string());
+                        }
+                    }
+                    fields.push(block);
+                } else {
+                    fields.push(vec![raw.trim().to_string()]);
+                }
             } else if !matches!(rule, "dev.gh.inline-token" | "dev.npm.inline-credentials") {
                 fields.push(vec![raw.trim().to_string()]);
             } else {
@@ -830,19 +861,19 @@ fn xml_tags(text: &str, mut visit: impl FnMut(&str, &str, &str, usize)) -> bool 
         line += rest[..start].bytes().filter(|b| *b == b'\n').count();
         rest = &rest[start..];
         let skip = if rest.starts_with("<!--") {
-            Some(("-->", 3))
+            Some((4, "-->"))
         } else if rest.starts_with("<![CDATA[") {
-            Some(("]]>", 3))
+            Some((9, "]]>"))
         } else if rest.starts_with("<?") {
-            Some(("?>", 2))
+            Some((2, "?>"))
         } else {
             None
         };
-        if let Some((end, width)) = skip {
-            let Some(end) = rest.find(end) else {
+        if let Some((open, end)) = skip {
+            let Some(rel) = rest[open..].find(end) else {
                 return false;
             };
-            let consumed = end + width;
+            let consumed = open + rel + end.len();
             line += rest[..consumed].bytes().filter(|b| *b == b'\n').count();
             rest = &rest[consumed..];
             continue;
@@ -976,6 +1007,86 @@ fn raw_literal(s: &str, _quote: Option<char>) -> bool {
     verbatim_literal(s)
 }
 
+/// Whether an XML line's last non-self-closing `open` tag is closed on the same line.
+fn xml_line_closed(line: &str, open: &str, close: &str) -> bool {
+    let tag_name = open.strip_prefix('<').unwrap_or(open);
+    let mut last_open_after = None;
+    let mut i = 0;
+    while let Some(rel) = line[i..].find('<') {
+        let start = i + rel;
+        let rest = &line[start..];
+        let skip = if rest.starts_with("<!--") {
+            Some((4, "-->"))
+        } else if rest.starts_with("<![CDATA[") {
+            Some((9, "]]>"))
+        } else if rest.starts_with("<?") {
+            Some((2, "?>"))
+        } else {
+            None
+        };
+        if let Some((delim, end_marker)) = skip {
+            let Some(after) = rest[delim..].find(end_marker) else {
+                break;
+            };
+            i = start + delim + after + end_marker.len();
+            continue;
+        }
+        let mut quote = None;
+        let mut end = 1;
+        while end < rest.len() {
+            let c = rest.as_bytes()[end];
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, b'\'' | b'"') => quote = Some(c),
+                (None, b'>') => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        if end == rest.len() {
+            break;
+        }
+        let inner = rest[1..end].trim();
+        let self_closed = inner.ends_with('/');
+        let name = inner
+            .trim_end_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if !self_closed && name == tag_name {
+            last_open_after = Some(start + end + 1);
+        }
+        i = start + end + 1;
+    }
+    last_open_after.map_or_else(|| line.contains(close), |at| line[at..].contains(close))
+}
+
+/// Closing index of a string that opens at byte 0 with `quote` (`"` handles `\"` and `\\`).
+pub(super) fn quoted_end(raw: &str, quote: char) -> Option<usize> {
+    let rest = raw.strip_prefix(quote)?;
+    let mut escaped = false;
+    for (i, c) in rest.char_indices() {
+        if quote == '"' && escaped {
+            escaped = false;
+        } else if quote == '"' && c == '\\' {
+            escaped = true;
+        } else if c == quote {
+            return Some(quote.len_utf8() + i);
+        }
+    }
+    None
+}
+
+pub(super) fn block_scalar_indicator(raw: &str) -> bool {
+    let v = raw.trim();
+    let v = match v.find('#') {
+        Some(at) if at > 0 && v.as_bytes()[at - 1].is_ascii_whitespace() => v[..at].trim_end(),
+        _ => v,
+    };
+    matches!(v.chars().next(), Some('|' | '>'))
+        && v[1..].chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))
+}
+
 /// Parse the single-line scalar subset emitted by these CLI configs, with
 /// `literal` judging the value, given the quote that held it, if any. No
 /// YAML tags, aliases, collections, block scalars, interpolation or shell
@@ -987,14 +1098,17 @@ fn scalar_literal_by(raw: &str, literal: fn(&str, Option<char>) -> bool) -> Opti
     }
     let quote = raw.chars().next().filter(|c| matches!(c, '\'' | '"'));
     let value = if let Some(quote) = quote {
-        let end = raw[1..].find(quote)? + 1;
+        let end = quoted_end(raw, quote)?;
         let rest = raw[end + 1..].trim();
         if !rest.is_empty() && !rest.starts_with('#') {
             return None;
         }
         &raw[1..end]
     } else {
-        raw.split_once(" #").map_or(raw, |(value, _)| value).trim()
+        let comment = raw.char_indices().find_map(|(i, c)| {
+            (i > 0 && c == '#' && raw.as_bytes()[i - 1].is_ascii_whitespace()).then_some(i)
+        });
+        comment.map_or(raw, |at| &raw[..at]).trim()
     };
     (literal(value, quote)
         && !value.starts_with(['|', '>', '{', '['])
@@ -1763,5 +1877,80 @@ mod rule_samples {
         for rule in RULES {
             assert_eq!(list.matches(&format!("{}\n", rule.id)).count(), 1);
         }
+    }
+
+    #[test]
+    fn xml_tags_does_not_match_overlapping_close_markers() {
+        for xml in [
+            "<!--><password>synthetic-only</password>-->",
+            "<?><password>synthetic-only</password>?>",
+        ] {
+            let mut tags = Vec::new();
+            assert!(xml_tags(xml, |name, _, _, _| tags.push(name.to_string())));
+            assert!(tags.is_empty(), "{xml}: {tags:?}");
+        }
+        for unclosed in ["<!-->", "<?>"] {
+            assert!(!xml_tags(unclosed, |_, _, _, _| {}), "{unclosed}");
+        }
+    }
+
+    #[test]
+    fn scalar_literal_handles_escaped_quotes_and_tab_comments() {
+        assert_eq!(
+            scalar_literal_by("\"syn\\\"thetic\" # comment", raw_literal),
+            Some("syn\\\"thetic")
+        );
+        assert_eq!(
+            scalar_literal_by("synthetic-only\t# comment", raw_literal),
+            Some("synthetic-only")
+        );
+        assert_eq!(
+            scalar_literal_by("synthetic#hash", raw_literal),
+            Some("synthetic#hash")
+        );
+    }
+
+    #[test]
+    fn xml_material_ignores_earlier_closing_tag_on_opening_line() {
+        let maven = |pw: &str| {
+            let xml = format!(
+                "<settings><servers><server><id>a</id><password>old</password></server><server><id>b</id><password>\n{pw}\n</password></server></servers></settings>"
+            );
+            material("dev.maven.settings-password", xml.as_bytes())
+        };
+        assert_ne!(maven("synthetic-first"), maven("synthetic-second"));
+
+        let fz = |pw: &str| {
+            let xml = format!(
+                "<FileZilla3><Servers><Server><Host>a</Host><Pass>old</Pass><Pass>\n{pw}\n</Pass></Server></Servers></FileZilla3>"
+            );
+            material("app.filezilla.saved-password", xml.as_bytes())
+        };
+        assert_ne!(fz("synthetic-first"), fz("synthetic-second"));
+    }
+
+    #[test]
+    fn xml_material_ignores_trailing_self_closing_tag_or_comment() {
+        let fz = |tail: &str| {
+            let xml = format!(
+                "<FileZilla3><Servers><Server><Host>a</Host><Pass>synthetic-secret</Pass><Pass/></Server></Servers>{tail}</FileZilla3>"
+            );
+            material("app.filezilla.saved-password", xml.as_bytes())
+        };
+        assert_eq!(
+            fz("\n<Settings>one</Settings>"),
+            fz("\n<Settings>two</Settings>")
+        );
+
+        let maven = |tail: &str| {
+            let xml = format!(
+                "<settings><servers><server><id>a</id><password>synthetic-secret</password><!-- <password> --></server></servers>{tail}</settings>"
+            );
+            material("dev.maven.settings-password", xml.as_bytes())
+        };
+        assert_eq!(
+            maven("\n<proxies>one</proxies>"),
+            maven("\n<proxies>two</proxies>")
+        );
     }
 }

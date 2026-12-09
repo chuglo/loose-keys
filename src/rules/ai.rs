@@ -132,13 +132,14 @@ pub(super) fn mcp_material(bytes: &[u8]) -> Option<Vec<u8>> {
 /// commas in theirs, so a file that is not strict JSON is tried without them.
 fn settings(bytes: &[u8]) -> Option<serde_json::Value> {
     serde_json::from_slice(bytes)
-        .or_else(|_| serde_json::from_slice(&without_comments(bytes)))
         .ok()
+        .or_else(|| serde_json::from_slice(&without_comments(bytes)?).ok())
 }
 
 /// JSON with `//` and `/* */` comments left out and trailing commas dropped,
-/// both only outside strings. Line breaks stay where they were.
-fn without_comments(bytes: &[u8]) -> Vec<u8> {
+/// both only outside strings. Line breaks stay where they were. Returns None
+/// when a `/*` comment is never closed.
+fn without_comments(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -165,7 +166,10 @@ fn without_comments(bytes: &[u8]) -> Vec<u8> {
                     }
                     i += 1;
                 }
-                i = (i + 2).min(bytes.len());
+                if i >= bytes.len() {
+                    return None;
+                }
+                i += 2;
             }
             b'}' | b']' => {
                 // Drop a comma that only white space separates from here.
@@ -182,7 +186,7 @@ fn without_comments(bytes: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 /// A literal secret: what holds it, the field it is in, and the value. The
@@ -458,8 +462,32 @@ fn key_parts(key: &str) -> impl Iterator<Item = &str> {
 /// A TOML string's text, without its quotes, when only a comment follows it.
 fn toml_string(raw: &str) -> Option<&str> {
     let raw = raw.trim();
+    for delim in ["\"\"\"", "'''"] {
+        if let Some(body) = raw.strip_prefix(delim) {
+            let mut escaped = false;
+            let mut close = None;
+            for (i, c) in body.char_indices() {
+                if delim == "\"\"\"" && escaped {
+                    escaped = false;
+                } else if delim == "\"\"\"" && c == '\\' {
+                    escaped = true;
+                } else if body[i..].starts_with(delim) {
+                    let mut end = i;
+                    let q = delim.as_bytes()[0];
+                    while body.as_bytes().get(end + 3) == Some(&q) && end - i < 2 {
+                        end += 1;
+                    }
+                    close = Some(end);
+                    break;
+                }
+            }
+            let end = close?;
+            let rest = body[end + 3..].trim_start();
+            return (rest.is_empty() || rest.starts_with('#')).then(|| &body[..end]);
+        }
+    }
     let quote = raw.chars().next().filter(|c| matches!(c, '"' | '\''))?;
-    let end = raw[1..].find(quote)? + 1;
+    let end = quoted_end(raw, quote)?;
     let rest = raw[end + 1..].trim_start();
     (rest.is_empty() || rest.starts_with('#')).then(|| &raw[1..end])
 }
@@ -1032,5 +1060,22 @@ mod tests {
                 file.len()
             );
         }
+    }
+
+    #[test]
+    fn toml_string_handles_escaped_quotes_and_multiline() {
+        assert_eq!(toml_string("\"syn\\\"thetic\""), Some("syn\\\"thetic"));
+        assert_eq!(
+            toml_string("\"\"\"synthetic-only\"\"\" # comment"),
+            Some("synthetic-only")
+        );
+    }
+
+    #[test]
+    fn unclosed_block_comment_after_json_is_unreadable() {
+        let err = mcp_hits(b"{\"mcpServers\":{}} /* unclosed\n")
+            .err()
+            .expect("unclosed comment must report unreadable");
+        assert_eq!(err.reason, "unreadable");
     }
 }

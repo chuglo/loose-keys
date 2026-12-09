@@ -50,10 +50,10 @@ fn gh_token_lines(text: &str) -> Vec<Hit> {
         while parents.last().is_some_and(|(level, _, _)| *level >= indent) {
             parents.pop();
         }
-        let Some((key, value)) = line.split_once(':') else {
+        let Some((key, value)) = yaml_pair(line) else {
             continue;
         };
-        let key = key.trim();
+        let key = unquote_yaml_key(key.trim());
         let supported_parent = parents.first().is_some_and(|(level, _, _)| *level == 0)
             && parents.iter().all(|(_, _, mapping)| *mapping)
             && (parents.len() == 1 || (parents.len() == 3 && parents[1].1 == "users"));
@@ -73,6 +73,36 @@ fn gh_token_lines(text: &str) -> Vec<Hit> {
     out
 }
 
+fn yaml_pair(line: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let colon = line.char_indices().find_map(|(i, c)| {
+        if quote == Some('"') && escaped {
+            escaped = false;
+        } else if quote == Some('"') && c == '\\' {
+            escaped = true;
+        } else if quote == Some(c) {
+            quote = None;
+        } else if i == 0 && matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if quote.is_none() && c == ':' {
+            let after = &line[i + 1..];
+            if after.is_empty() || after.starts_with(char::is_whitespace) {
+                return Some(i);
+            }
+        }
+        None
+    })?;
+    Some((&line[..colon], &line[colon + 1..]))
+}
+
+fn unquote_yaml_key(key: &str) -> &str {
+    key.strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,5 +114,32 @@ mod tests {
             "example.invalid:\n  users: |\n    account:\n      oauth_token: not-a-token\n"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn gh_enterprise_host_with_port_is_detected() {
+        for yaml in [
+            "ghe.example.invalid:8443:\n    oauth_token: synthetic-only-value\n",
+            "\"ghe.example.invalid:8443\": # comment\n    oauth_token: synthetic-only-value\n",
+        ] {
+            let hits = gh_hits(yaml.as_bytes()).unwrap();
+            assert_eq!(hits.len(), 1, "{yaml}");
+            assert_eq!(
+                hits[0].subject.as_deref(),
+                Some("ghe.example.invalid:8443"),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn gh_apostrophe_in_unquoted_key_and_block_scalar() {
+        let user_yaml =
+            "github.com:\n  users:\n    o'brien:\n      oauth_token: synthetic-only-value\n";
+        let hits = gh_hits(user_yaml.as_bytes()).unwrap();
+        assert_eq!(hits.len(), 1, "{user_yaml}");
+
+        let scalar_yaml = "github.com:\n  don't: |\n    oauth_token: not-a-token\n";
+        assert!(gh_token_lines(scalar_yaml).is_empty(), "{scalar_yaml}");
     }
 }
