@@ -91,7 +91,7 @@ unsafe extern "C" {
     fn ch_app_active() -> bool;
     fn ch_background_init(
         sleep: extern "C" fn(bool),
-        delivery: extern "C" fn(u64, bool),
+        delivery: extern "C" fn(u64, u8),
         allowed: extern "C" fn(u64) -> bool,
     );
     fn ch_login_status() -> u8;
@@ -1465,6 +1465,10 @@ const LIST_REPLACED: &str =
     "The review list was replaced during the scan, so nothing it found was saved. Scan again.";
 
 fn perform_scan(app: &App) -> Answer<ResultsView> {
+    perform_scan_with(app, || {})
+}
+
+fn perform_scan_with(app: &App, after_scan: impl FnOnce()) -> Answer<ResultsView> {
     let home = app.home.clone().map_err(|e| format!("Cannot scan: {e}."))?;
     if app.store.is_err() {
         return Err(
@@ -1487,11 +1491,18 @@ fn perform_scan(app: &App) -> Answer<ResultsView> {
     }
     let mut state = scan_state(app)?;
     emit(c"monitor-status", ());
+    let mut key_error = None;
     // The store creates the fingerprint key the first time it is saved.
-    if state.key.is_empty() && app.storage_error.lock().unwrap().is_none() {
-        match save_unchanged(app) {
-            Ok(saved) => state = saved,
-            Err(e) => *app.storage_error.lock().unwrap() = Some(e),
+    if state.key.is_empty() {
+        key_error = app.storage_error.lock().unwrap().clone();
+        if key_error.is_none() {
+            match save_unchanged(app) {
+                Ok(saved) => state = saved,
+                Err(e) => {
+                    *app.storage_error.lock().unwrap() = Some(e.clone());
+                    key_error = Some(e);
+                }
+            }
         }
     }
     let started_at = state.check_generation;
@@ -1510,11 +1521,12 @@ fn perform_scan(app: &App) -> Answer<ResultsView> {
         move |rule, bytes, shared| material_fingerprint(rule, &key, bytes, shared),
         |p| emit(c"scan-progress", p),
     );
+    after_scan();
     // Merge into the shared state in one step; the agent may be writing too.
     // The rechecks get their own time, counted once the store is locked:
     // from before the scan, or while the agent held the store, they could
     // have none left, and nothing was marked fixed.
-    let unreadable = app.storage_error.lock().unwrap().clone();
+    let unreadable = key_error.or_else(|| app.storage_error.lock().unwrap().clone());
     let saved = match unreadable {
         Some(error) => Err(error),
         None => update_state(app, |review| {
@@ -6103,5 +6115,68 @@ mod tests {
             json!({ "ok": null })
         );
         assert_ne!(inode(), written, "a changed list is saved");
+    }
+
+    #[test]
+    fn transient_save_failure_with_empty_key_does_not_report_list_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let _alone = one_scan();
+        let (home, app) = engine("transient-empty-key");
+        std::fs::write(
+            home.join("export.csv"),
+            "url,username,password\nhttps://a.example,alice,synthetic-only-value\n",
+        )
+        .unwrap();
+        let state_dir = home.join(review::STATE_DIR);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = perform_scan_with(&app, || {
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = refresh_state(&app);
+        });
+        let err = result.err();
+        assert!(
+            err.is_none(),
+            "transient initial save failure must not become LIST_REPLACED: {err:?}"
+        );
+        assert!(app.storage_unsaved.load(Ordering::SeqCst));
+        assert!(app.storage_error.lock().unwrap().is_some());
+        assert!(app.report.lock().unwrap().is_some());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn transient_read_error_with_existing_key_still_saves_when_cleared_mid_scan() {
+        use std::os::unix::fs::PermissionsExt;
+        let _alone = one_scan();
+        let (home, app) = engine("transient-existing-key");
+        let saved = save_unchanged(&app).unwrap();
+        assert!(!saved.key.is_empty());
+        assert!(!refresh_state(&app).key.is_empty());
+
+        std::fs::write(
+            home.join("export.csv"),
+            "url,username,password\nhttps://a.example,alice,synthetic-only-value\n",
+        )
+        .unwrap();
+        let state_file = home.join(review::STATE_DIR).join("state.json");
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _ = refresh_state(&app);
+        assert!(app.storage_error.lock().unwrap().is_some());
+        assert!(!app.storage_unsaved.load(Ordering::SeqCst));
+
+        let result = perform_scan_with(&app, || {
+            std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = refresh_state(&app);
+        });
+        assert!(result.is_ok(), "scan should succeed: {:?}", result.err());
+        assert!(
+            !app.storage_unsaved.load(Ordering::SeqCst),
+            "cleared transient read error must not latch storage_unsaved"
+        );
+        assert!(app.storage_error.lock().unwrap().is_none());
+        assert_eq!(app.store.as_ref().unwrap().read().unwrap().items.len(), 1);
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

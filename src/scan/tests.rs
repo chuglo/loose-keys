@@ -5614,3 +5614,68 @@ fn service_token_past_4kib_is_still_found_on_recheck() {
         "discovered file with a service token past 4 KiB must stay open on recheck"
     );
 }
+
+#[test]
+fn dotenv_fingerprint_ignores_non_secret_shell_syntax_while_zshrc_uses_shell_matcher() {
+    let f = Fixture::new("env-vs-shell-material");
+    let digest = |rule: &str, bytes: &[u8], shared: bool| -> String {
+        let mat = crate::rules::material(rule, bytes);
+        format!("{shared}:{}", String::from_utf8_lossy(&mat))
+    };
+
+    let body = |token: &str| {
+        format!("DB_PASSWORD=synthetic-only-value\nNOTES=hello; export OTHER_TOKEN={token}\n")
+    };
+    let cancel = || Arc::new(AtomicBool::new(false));
+    put(&f.0, "app/.env", body("first-value").as_bytes());
+    let env_one = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    put(&f.0, "app/.env", body("second-value").as_bytes());
+    let env_two = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    assert_eq!(env_one.findings.len(), 1);
+    assert_eq!(env_two.findings.len(), 1);
+    assert_eq!(
+        env_one.findings[0].fingerprint, env_two.findings[0].fingerprint,
+        "non-secret `; export` prose in .env must not change its fingerprint"
+    );
+
+    let key_env = |body_line: &str| {
+        format!(
+            concat!(
+                "JWT_PRIVATE_KEY=\"-----BEGIN ",
+                "PRIVATE KEY-----\n{body}\n-----END ",
+                "PRIVATE KEY-----\"\n"
+            ),
+            body = body_line
+        )
+    };
+    put(
+        &f.0,
+        "app/.env",
+        key_env("c3ludGhldGljLW9ubHktdmFsdWUx").as_bytes(),
+    );
+    let pem_one = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    put(
+        &f.0,
+        "app/.env",
+        key_env("c3ludGhldGljLW9ubHktdmFsdWUy").as_bytes(),
+    );
+    let pem_two = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    assert_eq!(pem_one.findings.len(), 1);
+    assert_eq!(pem_two.findings.len(), 1);
+    assert_ne!(
+        pem_one.findings[0].fingerprint, pem_two.findings[0].fingerprint,
+        "changing a later line of a multiline private key in .env must change its fingerprint"
+    );
+
+    fs::remove_file(f.0.join("app/.env")).unwrap();
+    put(&f.0, ".zshrc", body("first-value").as_bytes());
+    let shell_one = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    put(&f.0, ".zshrc", body("second-value").as_bytes());
+    let shell_two = Scan::report_controlled(&f.0, &[], &[], cancel(), digest, |_| {});
+    assert_eq!(shell_one.findings.len(), 2);
+    assert_eq!(shell_two.findings.len(), 2);
+    assert_ne!(
+        shell_one.findings[0].fingerprint, shell_two.findings[0].fingerprint,
+        "rotating an exported token in .zshrc must change its fingerprint"
+    );
+}

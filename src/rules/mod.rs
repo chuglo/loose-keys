@@ -436,8 +436,24 @@ fn any(_: &[u8]) -> bool {
     true
 }
 
+fn is_settings_env(rule: &Rule) -> bool {
+    rule.id == "secret.env-assignment" && rule.targets.contains(&Target::Name(".env*"))
+}
+
+pub(crate) fn material_key(rule: &Rule) -> &'static str {
+    if is_settings_env(rule) {
+        "secret.env-assignment:settings"
+    } else {
+        rule.id
+    }
+}
+
 /// Transient matched material for keyed GUI fingerprints. Never export this.
 pub fn material(rule: &str, bytes: &[u8]) -> Vec<u8> {
+    let (base_rule, settings_env) = match rule {
+        "secret.env-assignment:settings" => ("secret.env-assignment", true),
+        _ => (rule, false),
+    };
     if rule == "dev.docker.inline-auth" {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
             let mut pairs: Vec<_> = v["auths"]
@@ -500,7 +516,7 @@ pub fn material(rule: &str, bytes: &[u8]) -> Vec<u8> {
     // format. The one that matches this file is the one that reported it.
     let mut tests = RULES
         .iter()
-        .filter(|r| r.id == rule)
+        .filter(|r| r.id == base_rule && (!settings_env || is_settings_env(r)))
         .filter_map(|r| match r.matcher {
             Matcher::Whole { test, .. } => Some(test),
             _ => None,
@@ -528,7 +544,7 @@ pub fn material(rule: &str, bytes: &[u8]) -> Vec<u8> {
             .filter_map(|h| {
                 // A key in a .env file can run over several lines, each of
                 // them part of it.
-                let more = match (rule, &h.span) {
+                let more = match (base_rule, &h.span) {
                     ("secret.env-assignment", Some(span)) => bytes
                         .get(span.clone())
                         .map_or(0, |value| value.iter().filter(|b| **b == b'\n').count()),

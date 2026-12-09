@@ -727,7 +727,7 @@ impl Scan {
             _ => self.fingerprint.as_ref().map(|f| {
                 self.digests
                     .entry((rule.id, p.to_path_buf()))
-                    .or_insert_with(|| f(rule.id, bytes, shared))
+                    .or_insert_with(|| f(crate::rules::material_key(rule), bytes, shared))
                     .clone()
             }),
         };

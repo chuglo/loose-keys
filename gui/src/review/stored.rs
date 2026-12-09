@@ -69,6 +69,7 @@ impl Review {
         if reason != Reason::Kept {
             return Err(NOT_FOR_STORED.into());
         }
+        let (rule, path) = (item.rule.clone(), item.path.clone());
         forget(&mut self.stored.decisions, &item);
         let decision = Decision::about(item, reason, now, stamp);
         // With the comma before it in the stored list.
@@ -88,6 +89,7 @@ impl Review {
             return Err(STORED_DECISIONS_FULL.into());
         }
         decisions.push(decision);
+        self.clear_returned_if_decided(&rule, &path, now);
         Ok(())
     }
 

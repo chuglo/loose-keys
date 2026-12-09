@@ -618,13 +618,7 @@ impl Review {
         if stored {
             return self.decide_stored(item, reason, now, stamp);
         }
-        // The organization's entry for this place covers a stored sign-in
-        // there too, which may have been moved back on its own.
-        let shared_place = |i: &Item| i.rule == item.rule && i.path == item.path;
-        if !self.stored.items.iter().any(shared_place) {
-            self.returned
-                .retain(|r| !(r.rule == item.rule && r.path == item.path));
-        }
+        let (rule, path) = (item.rule.clone(), item.path.clone());
         forget(&mut self.decisions, &item);
         let value = reason != Reason::Kept;
         if value {
@@ -653,7 +647,24 @@ impl Review {
             );
         }
         self.decisions.push(decision);
+        self.clear_returned_if_decided(&rule, &path, now);
         Ok(())
+    }
+
+    pub(super) fn clear_returned_if_decided(&mut self, rule: &str, path: &str, now: u64) {
+        let open_review = self.items.iter().any(|i| {
+            i.rule == rule && i.path == path && !i.resolved && self.decision(i, now).is_none()
+        });
+        let open_stored = self.stored.items.iter().any(|i| {
+            i.rule == rule
+                && i.path == path
+                && !i.resolved
+                && self.decision_stored(i, now).is_none()
+        });
+        if !open_review && !open_stored {
+            self.returned
+                .retain(|r| !(r.rule == rule && r.path == path));
+        }
     }
 
     /// Move to Worth Reviewing, or to Stored Sign-ins: remove whatever sets
@@ -3543,5 +3554,94 @@ mod tests {
             .unwrap();
         assert!(state.returned.is_empty(), "{:?}", state.returned);
         assert_eq!(state.expected.len(), 1);
+    }
+
+    #[test]
+    fn decide_stored_and_decide_with_resolved_stored_clear_returned() {
+        let mut state = Review::default();
+        let stored_path = "~/.config/gh/hosts.yml";
+        let mut stored_report = report(&[]);
+        stored_report.findings = vec![Finding {
+            rule: "dev.gh.inline-token",
+            category: "developer-cloud",
+            kind: "inventory",
+            severity: "medium",
+            title: "GitHub CLI token",
+            explanation: "e",
+            path: stored_path.into(),
+            ..Finding::default()
+        }];
+        state.merge(&stored_report, |_, _| None);
+        state.set_expected(vec![Expected {
+            rule: "dev.gh.inline-token".into(),
+            path: stored_path.into(),
+        }]);
+        let stored_id = state.stored.items[0].id;
+        state.undo(stored_id);
+        assert_eq!(state.returned.len(), 1);
+        state
+            .decide(stored_id, Reason::Kept, 100, "then".into())
+            .unwrap();
+        assert!(
+            state.returned.is_empty(),
+            "deciding a stored sign-in should clear returned: {:?}",
+            state.returned
+        );
+
+        let shared_path = "~/.config/gh/other.yml";
+        let mut mixed = report(&[]);
+        mixed.findings = vec![
+            Finding {
+                rule: "dev.gh.inline-token",
+                category: "developer-cloud",
+                kind: "inventory",
+                severity: "medium",
+                title: "GitHub CLI token",
+                explanation: "e",
+                secret: Some("digest-s".into()),
+                path: shared_path.into(),
+                ..Finding::default()
+            },
+            Finding {
+                rule: "dev.gh.inline-token",
+                category: "developer-cloud",
+                kind: "review",
+                severity: "high",
+                title: "GitHub CLI token",
+                explanation: "e",
+                secret: Some("digest-r".into()),
+                path: shared_path.into(),
+                line: Some(1),
+                ..Finding::default()
+            },
+        ];
+        state.merge(&mixed, |_, _| None);
+        // Resolve the stored copy at shared_path.
+        mixed.findings.remove(0);
+        state.merge(&mixed, |_, _| Some(vec![]));
+        assert!(
+            state
+                .stored
+                .items
+                .iter()
+                .find(|i| i.path == shared_path)
+                .unwrap()
+                .resolved
+        );
+        state.set_expected(vec![Expected {
+            rule: "dev.gh.inline-token".into(),
+            path: shared_path.into(),
+        }]);
+        let review_id = state.items[0].id;
+        state.undo(review_id);
+        assert_eq!(state.returned.len(), 1);
+        state
+            .decide(review_id, Reason::Kept, 100, "then".into())
+            .unwrap();
+        assert!(
+            state.returned.is_empty(),
+            "resolved stored item at same place must not keep returned populated: {:?}",
+            state.returned
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::scan::{self, Limits, Scan};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{c_char, CStr, CString, OsStr};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -173,6 +173,18 @@ struct CheckStart {
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
 
+fn sqlite_base_for_event(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.as_bytes();
+    let base = name
+        .strip_suffix(b"-wal")
+        .or_else(|| name.strip_suffix(b"-journal"))?;
+    (!base.is_empty()).then(|| path.with_file_name(OsStr::from_bytes(base)))
+}
+
+fn path_affected_by(target: &Path, changed: &Path) -> bool {
+    target.starts_with(changed) || sqlite_base_for_event(changed).is_some_and(|base| target == base)
+}
+
 impl Agent {
     /// A number for a read of the state about to be made, or for a change
     /// to it, taken inside the store's update: a later read gets a larger one.
@@ -273,7 +285,7 @@ impl Agent {
             let rechecks = scan::Rechecks::new(&self.home, &stop);
             state.merge_observed(report, started.generation, |item, want| {
                 let path = crate::recheck_path(&item.path, Some(&self.home))?;
-                let changed = |only: &[PathBuf]| only.iter().any(|p| path.starts_with(p));
+                let changed = |only: &[PathBuf]| only.iter().any(|p| path_affected_by(&path, p));
                 if only.is_some_and(|only| !changed(only)) && !found.contains(item.path.as_str()) {
                     return None;
                 }
@@ -328,7 +340,7 @@ impl Agent {
                 .unwrap()
                 .open
                 .iter()
-                .any(|open| changed.iter().any(|p| open.starts_with(p)))
+                .any(|open| changed.iter().any(|p| path_affected_by(open, p)))
     }
 
     fn deliver(&self) {
@@ -359,13 +371,22 @@ impl Agent {
         if !self.store.read().is_ok_and(|state| due(&state)) || !self.claim_delivery() {
             return;
         }
+        let ticket = self.ticket();
         let attempt = self.store.update(|state| {
+            if !due(state) {
+                return Ok(None);
+            }
             state.attempted(crate::now());
-            Ok(state.revision)
+            Ok(Some(state.revision))
         });
         match attempt {
             // The bridge rechecks permission and the front app before sending.
-            Ok((_, revision)) => unsafe { crate::ch_notifications_send(revision) },
+            // SAFETY: ch_notifications_send is a C bridge function that takes a plain u64 revision by value.
+            Ok((_, Some(revision))) => unsafe { crate::ch_notifications_send(revision) },
+            Ok((state, None)) => {
+                self.remember(&state, ticket);
+                *self.delivering.lock().unwrap() = None;
+            }
             Err(e) => {
                 eprintln!("loose-keys agent: {e}");
                 *self.delivering.lock().unwrap() = None;
@@ -385,20 +406,21 @@ impl Agent {
         true
     }
 
-    /// The completion of a notification handed to macOS. `allowed` is
-    /// whether notifications were allowed when it came back.
-    fn delivered(&self, revision: u64, success: bool, allowed: bool) {
-        let state = if success {
+    /// The completion of a notification handed to macOS. `outcome`: 1 delivered,
+    /// 2 deferred/suppressed before sending, 0 failed. `allowed` is whether
+    /// notifications were allowed when it came back.
+    fn delivered(&self, revision: u64, outcome: u8, allowed: bool) {
+        let state = if outcome == 1 {
             self.store.update(|state| {
                 state.delivered(revision);
                 Ok(self.ticket())
             })
-        } else if !allowed {
-            // Refused because notifications are not allowed, which the
-            // bridge reports to `permission` first. No delivery failed, so
-            // the attempt is given back: turned on again, they find it owed.
+        } else if outcome == 2 || !allowed {
+            // Refused or suppressed without sending: refund the attempt and
+            // clear retry backoff so enabling or closing the window retries promptly.
             self.store.update(|state| {
                 state.attempts = state.attempts.saturating_sub(1);
+                state.retry_at = 0;
                 Ok(self.ticket())
             })
         } else {
@@ -409,7 +431,14 @@ impl Agent {
         match state {
             Ok((state, ticket)) => {
                 self.remember(&state, ticket);
-                if state.attempts < 3 {
+                if outcome == 2
+                    && allowed
+                    && state.monitoring
+                    && !state.paused
+                    && state.pending(crate::now())
+                {
+                    self.monitor.retry_in(Duration::from_secs(60));
+                } else if outcome == 0 && allowed && state.attempts < 3 {
                     let delay = state.retry_at.saturating_sub(crate::now()).max(1);
                     self.monitor.retry_in(Duration::from_secs(delay));
                 }
@@ -518,11 +547,11 @@ extern "C" fn allowed(revision: u64) -> bool {
     })
 }
 
-extern "C" fn delivered(revision: u64, success: bool) {
+extern "C" fn delivered(revision: u64, outcome: u8) {
     if let Some(agent) = AGENT.get() {
         agent.delivered(
             revision,
-            success,
+            outcome,
             crate::PERMISSION.load(Ordering::SeqCst) == 3,
         );
     }
@@ -643,6 +672,9 @@ fn work(agent: &'static Agent, mut full_pass: Option<Option<scan::Pending>>) {
     };
     let mut next_slice = Instant::now();
     let mut stalled = 0;
+    // A pass was given up after three stalled slices; keep blocking event_id
+    // advances until a subsequent full pass completes.
+    let mut abandoned_pass = false;
     // A pass is owed once the one under way has ended.
     let mut owed = false;
     // When a path whose check was cut short last asked for a full pass.
@@ -700,7 +732,10 @@ fn work(agent: &'static Agent, mut full_pass: Option<Option<scan::Pending>>) {
             // was, so it starts none.
             if let Ok(state) = agent.store.read() {
                 agent.remember(&state, ticket);
-                if full_pass.is_none() && pass_due(state.agent.baseline_at, crate::now()) {
+                if full_pass.is_none()
+                    && (abandoned_pass || pass_due(state.agent.baseline_at, crate::now()))
+                {
+                    abandoned_pass = false;
                     full_pass = Some(None);
                 }
             }
@@ -790,7 +825,8 @@ fn work(agent: &'static Agent, mut full_pass: Option<Option<scan::Pending>>) {
             if agent.concerns_review(&report, &ready) {
                 // A full pass stands for changes that were lost, so the place
                 // stays where it was until that pass has ended.
-                let place = (full_pass.is_none() && !owed).then(|| handled(&waiting, event));
+                let place = (full_pass.is_none() && !owed && !abandoned_pass)
+                    .then(|| handled(&waiting, event));
                 if !agent.record(&report, &started, Some(&ready), place, |h| {
                     h.changes += done
                 }) {
@@ -870,14 +906,19 @@ fn work(agent: &'static Agent, mut full_pass: Option<Option<scan::Pending>>) {
                     full_pass = Some(before);
                     next_slice = Instant::now() + unsaved_wait(agent.slice_pause, failed);
                 } else if !done && stalled < 3 {
+                    abandoned_pass = false;
                     full_pass = Some(Some(pending));
                     next_slice = Instant::now() + agent.slice_pause;
                 } else if std::mem::take(&mut owed) {
+                    abandoned_pass = false;
                     full_pass = Some(None);
                     next_slice = Instant::now() + agent.slice_pause;
+                } else {
+                    abandoned_pass = !done;
                 }
             }
         } else if tick
+            && !abandoned_pass
             && handled(&waiting, event) != 0
             && handled(&waiting, event) != agent.known.lock().unwrap().saved_event
         {
@@ -2669,7 +2710,7 @@ mod tests {
             revision
         };
         for _ in 0..3 {
-            f.agent.delivered(attempt(), false, false);
+            f.agent.delivered(attempt(), 2, false);
         }
         assert_eq!(
             f.app.read().unwrap().attempts,
@@ -2677,7 +2718,7 @@ mod tests {
             "a refusal spent an attempt"
         );
         // A delivery that failed with notifications allowed still counts.
-        f.agent.delivered(attempt(), false, true);
+        f.agent.delivered(attempt(), 0, true);
         assert_eq!(f.app.read().unwrap().attempts, 1);
         f.stop();
     }
@@ -2808,5 +2849,152 @@ mod tests {
             unfinished(finished, false, 2, &mut HashMap::new(), now),
             (set(&[]), false)
         );
+    }
+
+    #[test]
+    fn sqlite_wal_sidecar_event_resolves_deleted_credential() {
+        let f = Fixture::start("wal-sidecar", &[], |_| {});
+        f.first_pass();
+        let rel = "Library/Application Support/Google/Chrome/Default/Login Data";
+        let empty = Report {
+            schema: "loose-keys/report/1",
+            tool_version: "0.1.0",
+            generated_at: "2026-10-14T12:00:00Z".into(),
+            status: "complete",
+            context: "user",
+            coverage: crate::report::Coverage::default(),
+            findings: Vec::new(),
+            not_checked: Vec::new(),
+        };
+        let report = Report {
+            schema: "loose-keys/report/1",
+            tool_version: "0.1.0",
+            generated_at: "2026-10-14T12:00:00Z".into(),
+            status: "complete",
+            context: "user",
+            coverage: crate::report::Coverage::default(),
+            findings: vec![crate::report::Finding {
+                rule: "browser.chromium.saved-logins",
+                category: "browser",
+                kind: "review",
+                severity: "high",
+                title: "Chrome saved logins",
+                explanation: "e",
+                detail: Some("1 saved login".into()),
+                path: format!("~/{rel}"),
+                ..crate::report::Finding::default()
+            }],
+            not_checked: Vec::new(),
+        };
+        let (started, _) = f.agent.fingerprint();
+        assert!(f.agent.record(&report, &started, None, None, |_| {}));
+
+        let wal = f.home.join(format!("{rel}-wal"));
+        assert!(
+            f.agent.concerns_review(&empty, std::slice::from_ref(&wal)),
+            "WAL sidecar change must concern open item on base SQLite file"
+        );
+        let (started, _) = f.agent.fingerprint();
+        assert!(f.agent.record(&empty, &started, Some(&[wal]), None, |_| {}));
+        assert!(
+            f.app.read().unwrap().items[0].resolved,
+            "missing SQLite DB must resolve when only its WAL sidecar changed"
+        );
+        f.stop();
+    }
+
+    #[test]
+    fn denied_delivery_refunds_attempt_and_clears_retry_backoff() {
+        let f = Fixture::start("denied-backoff", &["export.csv"], |_| {});
+        f.first_pass();
+        let attempt = || {
+            let (_, revision) = f
+                .agent
+                .store
+                .update(|state| {
+                    state.attempted(crate::now());
+                    Ok(state.revision)
+                })
+                .unwrap();
+            revision
+        };
+        f.agent.delivered(attempt(), 2, false);
+        {
+            let state = f.app.read().unwrap();
+            assert_eq!(state.attempts, 0);
+            assert_eq!(state.retry_at, 0);
+        }
+        // A deferred delivery while notifications remain allowed (window open / not ready)
+        // refunds the attempt and clears backoff too.
+        f.agent.delivered(attempt(), 2, true);
+        {
+            let state = f.app.read().unwrap();
+            assert_eq!(state.attempts, 0);
+            assert_eq!(state.retry_at, 0);
+        }
+        // A real delivery failure still records the attempt and backoff.
+        f.agent.delivered(attempt(), 0, true);
+        {
+            let state = f.app.read().unwrap();
+            assert_eq!(state.attempts, 1);
+            assert!(state.retry_at > 0);
+        }
+        f.stop();
+    }
+
+    #[test]
+    fn abandoned_stalled_pass_does_not_advance_event_id() {
+        static SLICES: AtomicUsize = AtomicUsize::new(0);
+        fn count() -> bool {
+            SLICES.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        let mut f = Fixture::tuned(
+            "abandoned-event-id",
+            &[],
+            |_| {},
+            |agent| {
+                agent.low_power = count;
+                agent.slice.time = Duration::ZERO;
+                agent.slice_pause = Duration::from_millis(20);
+            },
+        );
+        f.until("three stalled slices abandon the pass", || {
+            SLICES.load(Ordering::SeqCst) >= 4
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        export(&f.home, "other.csv");
+        f.changes(&["other.csv"]);
+        let after_finding = f.wait("finding after abandoned pass", |s| s.items.len() == 1);
+        assert_eq!(
+            after_finding.agent.event_id, 0,
+            "event_id must stay 0 while an abandoned pass has not completed"
+        );
+
+        // Set a recent baseline_at so pass_due is false and tick retries
+        // strictly because of the abandoned pass.
+        f.agent
+            .store
+            .update(|s| {
+                s.agent.baseline_at = crate::now();
+                Ok(())
+            })
+            .unwrap();
+        std::fs::write(f.home.join("plain.txt"), b"ordinary\n").unwrap();
+        f.changes(&["plain.txt"]);
+        std::thread::sleep(Duration::from_millis(150));
+        let slices_before_tick = SLICES.load(Ordering::SeqCst);
+        f.tick();
+        f.until(
+            "tick retries abandoned pass even with recent baseline",
+            || SLICES.load(Ordering::SeqCst) > slices_before_tick,
+        );
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            f.app.read().unwrap().agent.event_id,
+            0,
+            "tick must not advance event_id past an abandoned pass"
+        );
+        f.stop();
     }
 }

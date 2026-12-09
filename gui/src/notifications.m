@@ -12,7 +12,7 @@ typedef void (*ReviewCallback)(void);
 static ReviewCallback reviewCallback;
 static id notificationDelegate;
 static void (*permissionCallback)(unsigned char);
-static void (*deliveryCallback)(unsigned long long, bool);
+static void (*deliveryCallback)(unsigned long long, unsigned char);
 static bool (*deliveryAllowed)(unsigned long long);
 static void (*sleepCallback)(bool);
 static id sleepObserver;
@@ -140,31 +140,32 @@ void ch_notifications_permission(void) {
 // The agent's delivery callback reads or saves the review list, which waits
 // while the agent's worker saves, so it never runs on the main queue: that
 // would hold up the agent's run loop, and its sleep and wake, behind a save.
-static void reportDelivery(unsigned long long revision, bool success) {
+// Outcome passed to deliveryCallback: 0 failed, 1 delivered, 2 deferred.
+static void reportDelivery(unsigned long long revision, unsigned char outcome) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        if (deliveryCallback) deliveryCallback(revision, success);
+        if (deliveryCallback) deliveryCallback(revision, outcome);
     });
 }
 
 void ch_notifications_send(unsigned long long revision) {
-    if (!NSBundle.mainBundle.bundleIdentifier) { if (deliveryCallback) deliveryCallback(revision, false); return; }
+    if (!NSBundle.mainBundle.bundleIdentifier) { if (deliveryCallback) deliveryCallback(revision, 0); return; }
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
     [center getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
         if (settings.authorizationStatus != UNAuthorizationStatusAuthorized) {
             // Turned off since the agent last asked. Said first, so the agent
             // takes the refusal for that and not for a delivery that failed.
             if (permissionCallback) permissionCallback(permissionValue(settings.authorizationStatus, NO));
-            if (deliveryCallback) deliveryCallback(revision, false);
+            reportDelivery(revision, 2);
             return;
         }
         // The agent's check reads the review list, which waits while the
         // agent's worker saves, so it runs off the main queue.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            if (deliveryAllowed && !deliveryAllowed(revision)) { if (deliveryCallback) deliveryCallback(revision, false); return; }
+            if (deliveryAllowed && !deliveryAllowed(revision)) { if (deliveryCallback) deliveryCallback(revision, 2); return; }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (reviewIsVisible()) { reportDelivery(revision, false); return; }
+                if (reviewIsVisible()) { reportDelivery(revision, 2); return; }
                 [center addNotificationRequest:reviewRequest() withCompletionHandler:^(NSError *error) {
-                    reportDelivery(revision, error == nil);
+                    reportDelivery(revision, error == nil ? 1 : 0);
                 }];
             });
         });
@@ -173,7 +174,7 @@ void ch_notifications_send(unsigned long long revision) {
 
 bool ch_app_active(void) { return reviewIsVisible(); }
 
-void ch_background_init(void (*sleep)(bool), void (*delivery)(unsigned long long, bool), bool (*allowed)(unsigned long long)) {
+void ch_background_init(void (*sleep)(bool), void (*delivery)(unsigned long long, unsigned char), bool (*allowed)(unsigned long long)) {
     sleepCallback = sleep;
     deliveryCallback = delivery;
     deliveryAllowed = allowed;

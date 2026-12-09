@@ -6,8 +6,8 @@
 static unsigned char permissionStatus;
 static void permissionResult(unsigned char value) { permissionStatus = value; }
 static unsigned long long deliveredRevision;
-static bool deliveredSuccess;
-static void deliveryResult(unsigned long long revision, bool success) { deliveredRevision = revision; deliveredSuccess = success; }
+static unsigned char deliveredOutcome;
+static void deliveryResult(unsigned long long revision, unsigned char outcome) { deliveredRevision = revision; deliveredOutcome = outcome; }
 static unsigned long long batchLast;
 static void watchedChange(const char *path, unsigned int flags) {}
 static void watchedBatch(unsigned long long last) { batchLast = last; }
@@ -29,7 +29,7 @@ int main(void) {
         assert(permissionValue(UNAuthorizationStatusNotDetermined, YES) == 5);
         deliveryCallback = deliveryResult;
         ch_notifications_send(7);
-        assert(deliveredRevision == 7 && !deliveredSuccess);
+        assert(deliveredRevision == 7 && deliveredOutcome == 0);
         // An event FSEvents numbers 0, such as the end of replayed history,
         // is not the place a batch ends at.
         watchChange = watchedChange;
